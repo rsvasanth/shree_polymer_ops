@@ -1,0 +1,322 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026, Shree Polymer and Contributors
+# See license.txt
+from __future__ import unicode_literals
+
+import frappe
+import unittest
+import json
+from shree_polymer_ops.api import process_transaction, retry_transaction, TransactionEngine
+
+
+class TestTransactionEngine(unittest.TestCase):
+	"""Test cases for the Generic Transaction Engine."""
+	
+	@classmethod
+	def setUpClass(cls):
+		"""Set up test fixtures once for all test methods."""
+		frappe.set_user("Administrator")
+		create_test_fixtures()
+	
+	def setUp(self):
+		"""Set up before each test."""
+		frappe.set_user("Administrator")
+		frappe.db.begin()
+	
+	def tearDown(self):
+		"""Clean up after each test."""
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+	
+	def test_manufacturing_workflow_orchestration(self):
+		"""
+		Test a complete manufacturing orchestration:
+		1. Create Work Order from existing BOM
+		2. Create Job Card using Work Order placeholder {{step_1_wo.name}}
+		3. Create Stock Entry (Material Transfer for Manufacture) using {{step_1_wo.name}}
+		"""
+		# Metadata should reference the trigger, e.g., a "Manufacturing Request"
+		# For this test, we'll use a dummy reference or leave it blank
+		payload = {
+			"context": {"console_id": "CONSOLE_01", "operator": "mes_user"},
+			"metadata": {
+				"process_name": "Manufacturing Orchestration",
+				"reference_doctype": "Warehouse", # Using an existing doc as reference to satisfy link validation
+				"reference_name": "Stores - SPP"
+			},
+			"sequence": [
+				{
+					"step_id": "step_1_wo",
+					"action": "create_doc",
+					"params": {
+						"doctype": "Work Order",
+						"production_item": "TEST-MU-ITEM",
+						"bom_no": self.bom_name,
+						"qty": 5,
+						"wip_warehouse": "WIP - SPP",
+						"fg_warehouse": "Finished Goods - SPP",
+						"source_warehouse": "Stores - SPP",
+						"company": "Shree Polymer Products",
+						"__submit": True
+					}
+				},
+				{
+					"step_id": "step_2_jc",
+					"action": "create_doc",
+					"params": {
+						"doctype": "Job Card",
+						"work_order": "{{step_1_wo.name}}",
+						"operation": "Test Operation",
+						"workstation": "TEST-WORKSTATION",
+						"for_quantity": 5,
+						"company": "Shree Polymer Products",
+						"wip_warehouse": "WIP - SPP"
+					}
+				},
+				{
+					"step_id": "step_3_se",
+					"action": "make_mapped_doc",
+					"params": {
+						"source_doctype": "Work Order",
+						"source_name": "{{step_1_wo.name}}",
+						"target_doctype": "Stock Entry",
+						"mapping_function": "erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry",
+						"args": {"purpose": "Material Transfer for Manufacture"}
+					}
+				}
+			]
+		}
+		
+		result = process_transaction(json.dumps(payload))
+		
+		self.assertEqual(result["status"], "success")
+		self.assertIn("step_1_wo", result["results"])
+		self.assertIn("step_2_jc", result["results"])
+		self.assertIn("step_3_se", result["results"])
+		
+		# Verify Job Card is linked to Work Order
+		wo_name = result["results"]["step_1_wo"]["name"]
+		jc_name = result["results"]["step_2_jc"]["name"]
+		se_name = result["results"]["step_3_se"]["name"]
+		
+		jc = frappe.get_doc("Job Card", jc_name)
+		self.assertEqual(jc.work_order, wo_name)
+		
+		se = frappe.get_doc("Stock Entry", se_name)
+		self.assertEqual(se.work_order, wo_name)
+
+	def test_dcr_orchestration(self):
+		"""
+		Test a complex DCR orchestration:
+		1. Create Work Order (Submitted)
+		2. Discover Job Card using filters
+		3. Update Job Card with production details
+		4. Create Stock Entry (Manufacture)
+		"""
+		payload = {
+			"context": {"console_id": "CONSOLE_DCR", "operator": "mes_user"},
+			"metadata": {
+				"process_name": "DCR Orchestration",
+				"reference_doctype": "Warehouse",
+				"reference_name": "Stores - SPP"
+			},
+			"sequence": [
+				{
+					"step_id": "create_wo",
+					"action": "create_doc",
+					"params": {
+						"doctype": "Work Order",
+						"production_item": "TEST-MU-ITEM",
+						"bom_no": self.bom_name,
+						"qty": 10,
+						"wip_warehouse": "WIP - SPP",
+						"fg_warehouse": "Finished Goods - SPP",
+						"source_warehouse": "Stores - SPP",
+						"company": "Shree Polymer Products",
+						"planned_start_date": frappe.utils.nowdate(),
+						"__submit": True
+					}
+				},
+				{
+					"step_id": "create_jc",
+					"action": "create_doc",
+					"params": {
+						"doctype": "Job Card",
+						"work_order": "{{create_wo.name}}",
+						"operation": "Test Operation",
+						"workstation": "TEST-WORKSTATION",
+						"for_quantity": 10,
+						"company": "Shree Polymer Products",
+						"wip_warehouse": "WIP - SPP"
+					}
+				},
+				{
+					"step_id": "create_se",
+					"action": "make_mapped_doc",
+					"params": {
+						"source_doctype": "Work Order",
+						"source_name": "{{create_wo.name}}",
+						"target_doctype": "Stock Entry",
+						"mapping_function": "erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry",
+						"args": {"purpose": "Material Transfer for Manufacture"}
+					}
+				}
+			]
+		}
+		
+		result = process_transaction(json.dumps(payload))
+		self.assertEqual(result["status"], "success")
+		
+		# Verify Stock Entry
+		se_name = result["results"]["create_se"]["name"]
+		se = frappe.get_doc("Stock Entry", se_name)
+		self.assertEqual(se.fg_completed_qty, 10.0)
+		self.assertEqual(se.work_order, result["results"]["create_wo"]["name"])
+
+	def test_atomic_rollback_complex_workflow(self):
+		"""Test that a failed step in a manufacturing sequence rolls back everything."""
+		payload = {
+			"context": {"console_id": "CONSOLE_01"},
+			"metadata": {
+				"process_name": "Failed Orchestration",
+				"reference_doctype": "Warehouse",
+				"reference_name": "Stores - SPP"
+			},
+			"sequence": [
+				{
+					"step_id": "step_1_wo",
+					"action": "create_doc",
+					"params": {
+						"doctype": "Work Order",
+						"production_item": "TEST-MU-ITEM",
+						"bom_no": self.bom_name,
+						"qty": 10,
+						"company": "Shree Polymer Products"
+					}
+				},
+				{
+					"step_id": "step_2_invalid",
+					"action": "create_doc",
+					"params": {
+						"doctype": "Job Card",
+						"work_order": "{{step_1_wo.name}}",
+						"workstation": "NON-EXISTENT-WORKSTATION" # Should trigger error
+					}
+				}
+			]
+		}
+		
+		with self.assertRaises(Exception):
+			process_transaction(json.dumps(payload))
+		
+		# Verify no Work Order was created due to rollback
+		work_orders = frappe.get_all("Work Order", filters={"production_item": "TEST-MU-ITEM", "qty": 10})
+		self.assertEqual(len(work_orders), 0)
+
+
+def create_test_fixtures():
+	"""Create a complete manufacturing setup for orchestration tests."""
+	if frappe.flags.test_transaction_fixtures_created:
+		return
+	
+	frappe.set_user("Administrator")
+	
+	# 1. Company
+	if not frappe.db.exists("Company", "Shree Polymer Products"):
+		frappe.get_doc({
+			"doctype": "Company",
+			"company_name": "Shree Polymer Products",
+			"abbr": "SPP",
+			"default_currency": "INR"
+		}).insert()
+	
+	# 2. Warehouses
+	for wh in ["Stores - SPP", "WIP - SPP", "Finished Goods - SPP"]:
+		if not frappe.db.exists("Warehouse", wh):
+			frappe.get_doc({
+				"doctype": "Warehouse",
+				"warehouse_name": wh,
+				"company": "Shree Polymer Products"
+			}).insert()
+			
+	# 3. Item Group
+	if not frappe.db.exists("Item Group", "Products"):
+		frappe.get_doc({
+			"doctype": "Item Group",
+			"item_group_name": "Products",
+			"is_group": 0,
+			"parent_item_group": "All Item Groups"
+		}).insert()
+		
+	# 4. Raw Material Item
+	if not frappe.db.exists("Item", "TEST-RM-ITEM"):
+		frappe.get_doc({
+			"doctype": "Item",
+			"item_code": "TEST-RM-ITEM",
+			"item_name": "Test Raw Material",
+			"stock_uom": "Kg",
+			"item_group": "Products",
+			"is_stock_item": 1,
+			"valuation_rate": 10.0,
+			"standard_rate": 10.0,
+			"gst_hsn_code": "999900"
+		}).insert()
+		
+	# 5. Finished Good Item
+	if not frappe.db.exists("Item", "TEST-MU-ITEM"):
+		frappe.get_doc({
+			"doctype": "Item",
+			"item_code": "TEST-MU-ITEM",
+			"item_name": "Test Manufacturing Item",
+			"stock_uom": "Nos",
+			"item_group": "Products",
+			"is_stock_item": 1,
+			"standard_rate": 100.0,
+			"gst_hsn_code": "999900"
+		}).insert()
+		
+	# Force update rates if items already existed
+	frappe.db.set_value("Item", "TEST-RM-ITEM", "valuation_rate", 10.0)
+	frappe.db.set_value("Item", "TEST-RM-ITEM", "standard_rate", 10.0)
+	frappe.db.set_value("Item", "TEST-MU-ITEM", "valuation_rate", 100.0)
+	frappe.db.set_value("Item", "TEST-MU-ITEM", "standard_rate", 100.0)
+	
+	# 6. Workstation
+	if not frappe.db.exists("Workstation", "TEST-WORKSTATION"):
+		frappe.get_doc({
+			"doctype": "Workstation",
+			"workstation_name": "TEST-WORKSTATION",
+			"production_capacity": 1,
+			"company": "Shree Polymer Products"
+		}).insert()
+		
+	# 7. BOM
+	bom_name = frappe.db.get_value("BOM", {"item": "TEST-MU-ITEM", "is_active": 1})
+	if not bom_name:
+		bom = frappe.get_doc({
+			"doctype": "BOM",
+			"item": "TEST-MU-ITEM",
+			"is_default": 1,
+			"is_active": 1,
+			"quantity": 1,
+			"with_operations": 1,
+			"items": [{
+				"item_code": "TEST-RM-ITEM",
+				"qty": 2
+			}],
+			"operations": [{
+				"operation": "Test Operation",
+				"workstation": "TEST-WORKSTATION",
+				"time_in_mins": 60,
+				"operating_cost": 100
+			}]
+		}).insert()
+		bom.reload() # Reload to avoid TimestampMismatchError
+		bom.submit()
+		bom_name = bom.name
+		
+	# Store BOM name for use in tests
+	TestTransactionEngine.bom_name = bom_name
+	
+	frappe.db.commit()
+	frappe.flags.test_transaction_fixtures_created = True

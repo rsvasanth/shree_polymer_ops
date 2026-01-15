@@ -1,0 +1,55 @@
+{
+    "context": {
+        "console_id": "CONSOLE_001",
+        "operator": "ravi@shreepolymer.com"
+    },
+    "metadata": {
+        "process_name": "DCR Receipt",
+        "reference_doctype": "Delivery Note",
+        "reference_name": "DN-2024-00123"
+    },
+    "sequence": [
+        {
+            "step_id": "step_1_wo",
+            "action": "create_doc",
+            "params": {
+                "doctype": "Work Order",
+                "production_item": "FG-COMPOUND-A",
+                "qty": 1000,
+                "wip_warehouse": "WIP - SPP",
+                "fg_warehouse": "Finished Goods - SPP",
+                "skip_transfer": 0
+            }
+        },
+        {
+            "step_id": "step_2_jc",
+            "action": "create_doc",
+            "params": {
+                "doctype": "Job Card",
+                "work_order": "{{step_1_wo.name}}",
+                "workstation": "MIXER-01",
+                "for_quantity": 1000
+            }
+        },
+        {
+            "step_id": "step_3_se",
+            "action": "create_doc",
+            "params": {
+                "doctype": "Stock Entry",
+                "stock_entry_type": "Manufacture",
+                "work_order": "{{step_1_wo.name}}",
+                "from_warehouse": "WIP - SPP",
+                "to_warehouse": "Finished Goods - SPP",
+                "fg_completed_qty": 1000
+            }
+        },
+        {
+            "step_id": "step_4_submit_se",
+            "action": "submit_doc",
+            "params": {
+                "doctype": "Stock Entry",
+                "name": "{{step_3_se.name}}"
+            }
+        }
+    ]
+}

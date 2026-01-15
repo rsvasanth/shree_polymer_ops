@@ -1,0 +1,87 @@
+{
+    "actions": [],
+    "allow_rename": 1,
+    "autoname": "format:{console_id}-{data_type}",
+    "creation": "2026-01-15 11:10:00.000000",
+    "doctype": "DocType",
+    "editable_grid": 1,
+    "engine": "InnoDB",
+    "field_order": [
+        "console_id",
+        "data_type",
+        "column_break_1",
+        "last_sync_datetime",
+        "last_sync_status",
+        "section_break_2",
+        "sync_details"
+    ],
+    "fields": [
+        {
+            "fieldname": "console_id",
+            "fieldtype": "Data",
+            "in_list_view": 1,
+            "label": "Console ID",
+            "reqd": 1
+        },
+        {
+            "fieldname": "data_type",
+            "fieldtype": "Select",
+            "in_list_view": 1,
+            "label": "Data Type",
+            "options": "Items\nWarehouses\nWorkstations\nBOMs\nOpen Delivery Notes",
+            "reqd": 1
+        },
+        {
+            "fieldname": "last_sync_datetime",
+            "fieldtype": "Datetime",
+            "in_list_view": 1,
+            "label": "Last Sync DateTime"
+        },
+        {
+            "fieldname": "last_sync_status",
+            "fieldtype": "Select",
+            "label": "Last Sync Status",
+            "options": "Success\nFailed\nPending"
+        },
+        {
+            "fieldname": "sync_details",
+            "fieldtype": "Small Text",
+            "label": "Sync Details",
+            "description": "Additional information about the sync (e.g., record count, errors)"
+        },
+        {
+            "fieldname": "column_break_1",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "section_break_2",
+            "fieldtype": "Section Break",
+            "label": "Details"
+        }
+    ],
+    "index_web_pages_for_search": 1,
+    "links": [],
+    "modified": "2026-01-15 11:10:00.000000",
+    "modified_by": "Administrator",
+    "module": "Shree Polymer Ops",
+    "name": "MES Sync Status",
+    "naming_rule": "Expression",
+    "owner": "Administrator",
+    "permissions": [
+        {
+            "create": 1,
+            "delete": 1,
+            "email": 1,
+            "export": 1,
+            "print": 1,
+            "read": 1,
+            "report": 1,
+            "role": "System Manager",
+            "share": 1,
+            "write": 1
+        }
+    ],
+    "sort_field": "modified",
+    "sort_order": "DESC",
+    "states": []
+}
