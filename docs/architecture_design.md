@@ -37,6 +37,13 @@ Transactional entries are captured in the **Console App**.
 *   **Background Sync**: A background worker attempts to push queued payloads to the Ops Gateway.
 *   **Retry Logic**: Exponential backoff for network-related failures.
 
+### 3. Stock Synchronization (Hybrid Intelligent Sync)
+For real-time stock availability during manufacturing scans, the system uses a hybrid approach:
+*   **Full Snapshot**: Periodic refresh of all stock balances (30 mins).
+*   **Delta Sync**: Real-time push/pull of stock changes (30 seconds).
+*   **On-Demand Lookup**: Direct API call for critical validations during scanning.
+*   **SLE Aggregation**: Calculation logic uses `tabStock Ledger Entry` for absolute accuracy.
+
 ## Security Model
 
 > [!IMPORTANT]

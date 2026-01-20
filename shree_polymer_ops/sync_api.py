@@ -13,6 +13,101 @@ import frappe
 
 
 @frappe.whitelist()
+def ping():
+	"""Lightweight endpoint for console health checks."""
+	return {"status": "success", "message": "pong"}
+
+
+@frappe.whitelist()
+def register_console(instance_id, console_url, webhook_secret, console_name=None):
+	"""
+	Register a Console instance for real-time updates.
+	Called by the Console on startup or manual registration.
+	"""
+	if not instance_id or not console_url or not webhook_secret:
+		frappe.throw("Instance ID, Console URL, and Webhook Secret are required.")
+	
+	if frappe.db.exists("Console Registry", instance_id):
+		doc = frappe.get_doc("Console Registry", instance_id)
+		doc.console_url = console_url
+		doc.webhook_secret = webhook_secret
+		if console_name:
+			doc.console_name = console_name
+		doc.is_active = 1
+		doc.save(ignore_permissions=True)
+	else:
+		frappe.get_doc({
+			"doctype": "Console Registry",
+			"instance_id": instance_id,
+			"console_url": console_url,
+			"webhook_secret": webhook_secret,
+			"console_name": console_name or instance_id,
+			"is_active": 1
+		}).insert(ignore_permissions=True)
+	
+	return {"status": "success", "message": f"Console {instance_id} registered successfully."}
+
+
+def trigger_console_sync(doc, method=None):
+	"""
+	Background task to notify registered consoles of a change.
+	Hooked to on_update of master doctypes.
+	"""
+	# Debounce: We could add logic here to avoid notification storms
+	# For now, we just enqueue the notification
+	frappe.enqueue(
+		"shree_polymer_ops.sync_api.notify_consoles",
+		doctype=doc.doctype,
+		docname=doc.name,
+		event=method,
+		now=frappe.flags.in_test
+	)
+
+
+def notify_consoles(doctype, docname, event):
+	"""Send POST requests to all active registered consoles."""
+	from frappe.integrations.utils import make_post_request
+	import json
+
+	active_consoles = frappe.get_all(
+		"Console Registry", 
+		filters={"is_active": 1}, 
+		fields=["name", "instance_id", "console_url"]
+	)
+
+	payload = {
+		"doctype": doctype,
+		"docname": docname,
+		"event": event
+	}
+
+	for console_data in active_consoles:
+		console = frappe.get_doc("Console Registry", console_data.name)
+		try:
+			# Target endpoint on the console (whitelisted method)
+			url = f"{console.console_url}/api/method/shree_polymer_console.shree_polymer_console.sync_handler.trigger_realtime_sync"
+			print(f"🚀 Notifying console {console.instance_id} at {url}...")
+			
+			secret = console.get_password("webhook_secret")
+			headers = {
+				"X-Webhook-Secret": secret
+			}
+			
+			# Note: We send the secret in a header for verification
+			make_post_request(url, headers=headers, data=payload)
+			
+			console.last_ping_time = frappe.utils.now()
+			console.connection_status = "Online"
+			console.save(ignore_permissions=True)
+		except Exception as e:
+			print(f"❌ Failed to notify console {console.instance_id}: {str(e)}")
+			console.connection_status = "Offline"
+			console.save(ignore_permissions=True)
+
+	frappe.db.commit()
+
+
+@frappe.whitelist()
 def get_console_bootstrap_data():
 	"""
 	Get consolidated master data for console offline cache.
@@ -33,7 +128,9 @@ def get_console_bootstrap_data():
 		"quality_inspection_templates": get_quality_templates(),
 		"batch_settings": get_batch_settings(),
 		"open_work_orders": get_open_work_orders(),
-		"open_delivery_notes": get_open_delivery_notes()
+		"open_delivery_notes": get_open_delivery_notes(),
+		"users": get_users(),
+		"employees": get_employees()
 	}
 
 
@@ -184,7 +281,7 @@ def get_uoms():
 	return frappe.get_all(
 		"UOM",
 		fields=["name", "must_be_whole_number", "enabled"],
-		limit=200
+		limit=1000
 	)
 
 
@@ -261,6 +358,39 @@ def get_open_delivery_notes():
 	)
 
 
+def get_users():
+	"""Get users with Manufacturing or Stock roles for console access."""
+	users = frappe.get_all("User",
+		filters={"enabled": 1, "user_type": "System User"},
+		fields=["name", "full_name", "email", "user_image"]
+	)
+	
+	result = []
+	for user in users:
+		roles = frappe.get_all("Has Role",
+			filters={"parent": user.name},
+			pluck="role"
+		)
+		if roles:
+			result.append({
+				"name": user.name,
+				"full_name": user.full_name,
+				"email": user.email,
+				"user_image": user.user_image,
+				"roles": roles
+			})
+	return result
+
+
+def get_employees():
+	"""Get active employees for labor attribution."""
+	return frappe.get_all(
+		"Employee",
+		filters={"status": "Active"},
+		fields=["name", "employee_name", "user_id", "designation", "branch", "department"]
+	)
+
+
 def _get_fields(doctype, fields):
 	"""Filter fields that exist in the doctype, always including 'name'."""
 	meta = frappe.get_meta(doctype)
@@ -314,3 +444,424 @@ def get_item_details(item_code):
 		result["quality_template"] = template.as_dict()
 	
 	return result
+
+# ============================================================================
+# STOCK BALANCE SYNCHRONIZATION APIs
+# Added for Console Stock Cache - Cross-Site Sync Support
+# ============================================================================
+
+import hashlib
+from frappe.utils import now, add_to_date
+
+
+@frappe.whitelist()
+def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
+	"""
+	Get complete stock snapshot for console app initial load.
+	Bin-driven optimization for massive SLE tables (1M+ records).
+	"""
+	frappe.db.sql("SET SQL_BIG_SELECTS=1")
+	
+	warehouses = warehouse_filters or _get_relevant_warehouses()
+	item_groups = item_group_filters or ["Compound", "Master Batch", "Finished Product", "Plastisizer", "Rubber", "Carbon", "Chemicals", "Pre-Form", "Chemical"]
+	
+	if isinstance(warehouses, str): warehouses = [warehouses]
+	if isinstance(item_groups, str): item_groups = [item_groups]
+	
+	if not warehouses:
+		return {"timestamp": now(), "warehouse_count": 0, "record_count": 0, "data": [], "checksum": ""}
+	
+	# Check for custom Batch fields
+	batch_meta = frappe.get_meta("Batch")
+	has_spp_batch_no = batch_meta.has_field("spp_batch_no")
+	has_barcode = batch_meta.has_field("barcode")
+	
+	batch_fields = ["batch.name as batch_no", "batch.expiry_date as batch_expiry", "batch.manufacturing_date as batch_manufacturing_date"]
+	if has_spp_batch_no: batch_fields.append("batch.spp_batch_no")
+	if has_barcode: batch_fields.append("batch.barcode")
+	
+	warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
+	group_placeholders = ", ".join(["%s"] * len(item_groups))
+	
+	# BIN-DRIVEN QUERY: Drive from Bin table (few thousand rows) instead of SLE (1.6M rows)
+	query = f"""
+		SELECT 
+			bin_data.item_code,
+			item.item_name,
+			bin_data.warehouse,
+			sle.actual_qty,
+			bin_data.reserved_qty,
+			bin_data.ordered_qty,
+			bin_data.planned_qty,
+			bin_data.projected_qty,
+			item.valuation_rate,
+			{", ".join(batch_fields)},
+			item.stock_uom,
+			item.has_batch_no,
+			item.item_group,
+			ware.warehouse_type
+		FROM (
+			SELECT item_code, warehouse, reserved_qty, ordered_qty, planned_qty, projected_qty
+			FROM `tabBin`
+			WHERE warehouse IN ({warehouse_placeholders}) AND actual_qty > 0
+		) bin_data
+		INNER JOIN `tabItem` item ON bin_data.item_code = item.name
+		INNER JOIN `tabWarehouse` ware ON bin_data.warehouse = ware.name
+		INNER JOIN (
+			SELECT item_code, warehouse, batch_no, SUM(actual_qty) as actual_qty
+			FROM `tabStock Ledger Entry`
+			WHERE is_cancelled = 0
+			GROUP BY item_code, warehouse, batch_no
+			HAVING SUM(actual_qty) > 0
+		) sle ON sle.item_code = bin_data.item_code AND sle.warehouse = bin_data.warehouse
+		LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
+		WHERE 
+			item.item_group IN ({group_placeholders})
+			AND item.disabled = 0
+		ORDER BY 
+			bin_data.item_code, bin_data.warehouse, batch.creation DESC
+	"""
+	
+	params = list(warehouses) + list(item_groups)
+	snapshot = frappe.db.sql(query, tuple(params), as_dict=True)
+	
+	# Processing
+	for record in snapshot:
+		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
+		if not has_spp_batch_no: record['spp_batch_no'] = None
+		if not has_barcode: record['barcode'] = None
+	
+	checksum = hashlib.md5(frappe.as_json(snapshot).encode()).hexdigest()
+	
+	return {
+		"timestamp": now(),
+		"warehouse_count": len(warehouses),
+		"record_count": len(snapshot),
+		"data": snapshot,
+		"checksum": checksum
+	}
+
+
+@frappe.whitelist()
+def get_stock_deltas(since_timestamp, warehouse_filters=None):
+	"""
+	Get only stock changes since last sync.
+	More efficient than full snapshot for regular updates.
+	
+	Args:
+		since_timestamp: Datetime string of last sync
+		warehouse_filters: List of warehouse names (optional)
+		
+	Returns:
+		{
+			"timestamp": "2026-01-20 11:00:00",
+			"since": "2026-01-20 10:59:30",
+			"changes": [...],
+			"has_changes": True,
+			"change_count": 15
+		}
+	"""
+	warehouses = warehouse_filters
+	if not warehouses:
+		warehouses = _get_relevant_warehouses()
+	
+	# Ensure warehouses is a list
+	if isinstance(warehouses, str):
+		warehouses = [warehouses]
+	
+	if not warehouses:
+		return {
+			"timestamp": now(),
+			"since": since_timestamp,
+			"changes": [],
+			"has_changes": False,
+			"change_count": 0
+		}
+	
+	# 1. Find changed entries from Stock Ledger (actual qty movements)
+	sle_query = f"""
+		SELECT DISTINCT item_code, warehouse
+		FROM `tabStock Ledger Entry`
+		WHERE modified >= %s AND warehouse IN ({warehouse_placeholders}) AND is_cancelled = 0
+	"""
+	
+	# 2. Find changed entries from Bin (reserved/projected qty changes)
+	bin_query = f"""
+		SELECT DISTINCT item_code, warehouse
+		FROM `tabBin`
+		WHERE modified >= %s AND warehouse IN ({warehouse_placeholders})
+	"""
+	
+	sle_changes = frappe.db.sql(sle_query, (since_timestamp, *warehouses), as_dict=True)
+	bin_changes = frappe.db.sql(bin_query, (since_timestamp, *warehouses), as_dict=True)
+	
+	affected_pairs = set((e.item_code, e.warehouse) for e in sle_changes + bin_changes)
+	
+	if not affected_pairs:
+		return {
+			"timestamp": now(),
+			"since": since_timestamp,
+			"changes": [],
+			"has_changes": False,
+			"change_count": 0
+		}
+	
+	# Group by item-warehouse to optimize balance fetching
+	# We'll fetch all balances for the affected item-warehouse pairs in one go
+	affected_pairs = set((e.item_code, e.warehouse) for e in changed_entries)
+	
+	all_balances = []
+	for item_code, warehouse in affected_pairs:
+		# Use None for batch_no to get all batches for this pair
+		balances = _get_all_batches_balance(item_code, warehouse)
+		if balances:
+			all_balances.extend(balances)
+			
+	return {
+		"timestamp": now(),
+		"since": since_timestamp,
+		"changes": all_balances,
+		"has_changes": len(all_balances) > 0,
+		"change_count": len(all_balances)
+	}
+
+
+@frappe.whitelist()
+def get_batch_stock_details(barcode=None, batch_no=None, item_code=None, spp_batch_no=None):
+	"""
+	Quick lookup for scanned barcode or batch number.
+	Returns stock availability across all warehouses.
+	
+	Args:
+		barcode: Barcode to lookup
+		batch_no: Batch number to lookup
+		item_code: Item code (optional, helps narrow search)
+		spp_batch_no: SPP batch number (internal tracking)
+		
+	Returns:
+		{
+			"status": "success",
+			"batch_no": "BATCH-001",
+			"item_code": "MB_EH0039",
+			"total_available": 100.5,
+			"warehouses": [...]
+		}
+	"""
+	if not any([barcode, batch_no, item_code, spp_batch_no]):
+		return {
+			"status": "error",
+			"message": "Provide at least one: barcode, batch_no, item_code, or spp_batch_no"
+		}
+	
+	# Find batch from barcode or spp_batch_no
+	if barcode:
+		batch = frappe.db.get_value(
+			"Batch",
+			{"barcode": barcode},
+			["name", "item", "spp_batch_no", "expiry_date", "manufacturing_date"],
+			as_dict=True
+		)
+		if not batch:
+			return {"status": "error", "message": f"Barcode '{barcode}' not found"}
+		
+		batch_no = batch.name
+		item_code = batch.item
+	
+	elif spp_batch_no:
+		batch = frappe.db.get_value(
+			"Batch",
+			{"spp_batch_no": spp_batch_no},
+			["name", "item", "barcode", "expiry_date", "manufacturing_date"],
+			as_dict=True
+		)
+		if not batch:
+			return {"status": "error", "message": f"SPP Batch '{spp_batch_no}' not found"}
+		
+		batch_no = batch.name
+		item_code = batch.item
+	
+	# Get stock balances for this batch across all warehouses
+	balances_query = """
+		SELECT 
+			bin.warehouse,
+			bin.actual_qty,
+			bin.reserved_qty,
+			bin.actual_qty - bin.reserved_qty as available_qty,
+			bin.valuation_rate,
+			ware.warehouse_type
+		FROM 
+			`tabBin` bin
+		INNER JOIN
+			`tabWarehouse` ware ON bin.warehouse = ware.name
+		WHERE 
+			bin.item_code = %s
+			AND bin.batch_no = %s
+			AND bin.actual_qty > 0
+		ORDER BY
+			bin.warehouse
+	"""
+	
+	balances = frappe.db.sql(
+		balances_query,
+		(item_code, batch_no),
+		as_dict=True
+	)
+	
+	# Get item details
+	item = frappe.db.get_value(
+		"Item",
+		item_code,
+		["item_name", "item_group", "stock_uom"],
+		as_dict=True
+	)
+	
+	total_available = sum(b.get('available_qty', 0) for b in balances)
+	
+	return {
+		"status": "success",
+		"batch_no": batch_no,
+		"item_code": item_code,
+		"item_name": item.get('item_name') if item else None,
+		"item_group": item.get('item_group') if item else None,
+		"stock_uom": item.get('stock_uom') if item else None,
+		"spp_batch_no": batch.get('spp_batch_no') if isinstance(batch, dict) else spp_batch_no,
+		"barcode": batch.get('barcode') if isinstance(batch, dict) else barcode,
+		"total_available": total_available,
+		"warehouses": balances
+	}
+
+
+@frappe.whitelist()
+def get_current_stock(item_code, warehouse, batch_no=None):
+	"""
+	Get current stock for specific item-warehouse-batch combination.
+	Used for on-demand real-time lookup.
+	
+	Args:
+		item_code: Item code
+		warehouse: Warehouse name
+		batch_no: Batch number (optional)
+		
+	Returns:
+		Stock balance details or None
+	"""
+	balance = _get_current_bin_balance(item_code, warehouse, batch_no)
+	
+	if balance:
+		return {"status": "success", "data": balance}
+	else:
+		return {
+			"status": "not_found",
+			"message": f"No stock found for {item_code} in {warehouse}" +
+					  (f" batch {batch_no}" if batch_no else "")
+		}
+
+
+# Helper Functions for Stock Sync
+
+def _get_current_bin_balance(item_code, warehouse, batch_no=None):
+	"""
+	Get current stock balance for item-warehouse-batch using Stock Ledger Entry aggregation.
+	"""
+	results = _get_all_batches_balance(item_code, warehouse, batch_no)
+	return results[0] if results else None
+
+
+def _get_all_batches_balance(item_code, warehouse, batch_no=None):
+	"""
+	Get current stock balance for all batches of an item-warehouse using Stock Ledger Entry aggregation.
+	Correctly distributes reserved_qty only to the first batch.
+	
+	Returns:
+		List of stock balance dicts
+	"""
+	# Check which Batch fields exist (spp_batch_no and barcode are custom)
+	batch_meta = frappe.get_meta("Batch")
+	has_spp_batch_no = batch_meta.has_field("spp_batch_no")
+	has_barcode = batch_meta.has_field("barcode")
+	
+	# Build batch field selection
+	batch_fields = ["batch.expiry_date as batch_expiry", "batch.manufacturing_date as batch_manufacturing_date"]
+	if has_spp_batch_no:
+		batch_fields.append("batch.spp_batch_no")
+	if has_barcode:
+		batch_fields.append("batch.barcode")
+	
+	batch_select = ", " + ", ".join(batch_fields)
+	
+	# Query using Stock Ledger Entry aggregation
+	# Note: We REMOVED the HAVING condition to allow zero balances if requested via delta
+	query = f"""
+		SELECT 
+			sle.item_code,
+			item.item_name,
+			item.item_group,
+			sle.warehouse,
+			sle.batch_no,
+			SUM(sle.actual_qty) as actual_qty,
+			CASE 
+				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, sle.batch_no DESC) = 1 
+				THEN COALESCE(bin.reserved_qty, 0) 
+				ELSE 0 
+			END as reserved_qty,
+			CASE 
+				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, sle.batch_no DESC) = 1 
+				THEN COALESCE(bin.projected_qty, 0) 
+				ELSE 0 
+			END as projected_qty,
+			sle.valuation_rate,
+			item.stock_uom,
+			item.has_batch_no
+			{batch_select}
+		FROM 
+			`tabStock Ledger Entry` sle
+		INNER JOIN 
+			`tabItem` item ON sle.item_code = item.name
+		LEFT JOIN 
+			`tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
+		LEFT JOIN
+			`tabBin` bin ON bin.item_code = sle.item_code AND bin.warehouse = sle.warehouse
+		WHERE 
+			sle.item_code = %s
+			AND sle.warehouse = %s
+			AND sle.is_cancelled = 0
+			{f"AND sle.batch_no = '{batch_no}'" if batch_no else ""}
+		GROUP BY 
+			sle.item_code, sle.warehouse, sle.batch_no
+		ORDER BY 
+			sle.item_code, sle.warehouse, batch.creation DESC
+	"""
+	
+	records = frappe.db.sql(query, (item_code, warehouse), as_dict=True)
+	
+	for record in records:
+		# Calculate available qty
+		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
+		
+		# Ensure optional fields have None if not present
+		if not has_spp_batch_no:
+			record['spp_batch_no'] = None
+		if not has_barcode:
+			record['barcode'] = None
+	
+	return records
+
+
+def _get_relevant_warehouses():
+	"""
+	Get list of warehouses relevant for console sync.
+	Filters out disabled warehouses and warehouse groups.
+	
+	Returns:
+		List of warehouse names
+	"""
+	warehouses = frappe.get_all(
+		"Warehouse",
+		filters={
+			"is_group": 0,
+			"disabled": 0
+		},
+		pluck="name"
+	)
+	
+	return warehouses

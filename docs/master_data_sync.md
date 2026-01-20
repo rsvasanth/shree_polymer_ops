@@ -43,6 +43,16 @@ Returns all master data in one call for initial console setup.
 - **`get_open_work_orders()`**: In-progress/planned work orders
 - **`get_open_delivery_notes()`**: Delivery notes ready for DCR
 
+### 7. Stock Synchronization (New)
+These endpoints support the **Hybrid Intelligent Sync** for real-time stock validation:
+- **`get_full_stock_snapshot(warehouse_filters)`**: Full Item-Warehouse-Batch balances.
+- **`get_stock_deltas(since_timestamp)`**: Incremental updates since last sync.
+- **`get_batch_stock_details(barcode/batch_no)`**: Instant lookup for scanned barcodes.
+- **`get_current_stock(item, warehouse, batch)`**: Real-time on-demand stock balance.
+
+> [!NOTE]
+> Stock calculation is performed via **Stock Ledger Entry (SLE) aggregation** to bypass `Bin` table limitations and provide true batch-level accuracy.
+
 ## Key Improvements
 
 ### Comprehensive Item Data

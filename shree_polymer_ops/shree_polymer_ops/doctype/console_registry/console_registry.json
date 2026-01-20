@@ -1,0 +1,108 @@
+{
+    "actions": [],
+    "allow_rename": 1,
+    "autoname": "field:instance_id",
+    "creation": "2026-01-20 15:00:00.000000",
+    "doctype": "DocType",
+    "editable_grid": 1,
+    "engine": "InnoDB",
+    "field_order": [
+        "instance_id",
+        "console_name",
+        "console_url",
+        "webhook_secret",
+        "is_active",
+        "column_break_1",
+        "last_ping_time",
+        "connection_status",
+        "section_break_2",
+        "registration_details"
+    ],
+    "fields": [
+        {
+            "fieldname": "instance_id",
+            "fieldtype": "Data",
+            "in_list_view": 1,
+            "label": "Instance ID",
+            "reqd": 1,
+            "unique": 1
+        },
+        {
+            "fieldname": "console_name",
+            "fieldtype": "Data",
+            "in_list_view": 1,
+            "label": "Console Name"
+        },
+        {
+            "fieldname": "console_url",
+            "fieldtype": "Data",
+            "in_list_view": 1,
+            "label": "Console URL",
+            "reqd": 1
+        },
+        {
+            "fieldname": "webhook_secret",
+            "fieldtype": "Password",
+            "label": "Webhook Secret",
+            "description": "Shared secret for authenticating notifications sent to this console."
+        },
+        {
+            "default": "1",
+            "fieldname": "is_active",
+            "fieldtype": "Check",
+            "label": "Is Active"
+        },
+        {
+            "fieldname": "column_break_1",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "last_ping_time",
+            "fieldtype": "Datetime",
+            "label": "Last Ping Time",
+            "read_only": 1
+        },
+        {
+            "fieldname": "connection_status",
+            "fieldtype": "Select",
+            "label": "Connection Status",
+            "options": "Online\nOffline\nAuth Error",
+            "read_only": 1
+        },
+        {
+            "fieldname": "section_break_2",
+            "fieldtype": "Section Break",
+            "label": "Additional Information"
+        },
+        {
+            "fieldname": "registration_details",
+            "fieldtype": "JSON",
+            "label": "Registration Details"
+        }
+    ],
+    "index_web_pages_for_search": 1,
+    "links": [],
+    "modified": "2026-01-20 15:00:00.000000",
+    "modified_by": "Administrator",
+    "module": "Shree Polymer Ops",
+    "name": "Console Registry",
+    "naming_rule": "By fieldname",
+    "owner": "Administrator",
+    "permissions": [
+        {
+            "create": 1,
+            "delete": 1,
+            "email": 1,
+            "export": 1,
+            "print": 1,
+            "read": 1,
+            "report": 1,
+            "role": "System Manager",
+            "share": 1,
+            "write": 1
+        }
+    ],
+    "sort_field": "modified",
+    "sort_order": "DESC",
+    "states": []
+}

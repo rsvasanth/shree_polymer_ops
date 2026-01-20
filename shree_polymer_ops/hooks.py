@@ -137,13 +137,20 @@ app_license = "mit"
 # ---------------
 # Hook on document methods and events
 
-# doc_events = {
-# 	"*": {
-# 		"on_update": "method",
-# 		"on_cancel": "method",
-# 		"on_trash": "method"
-# 	}
-# }
+doc_events = {
+	"Item": {
+		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
+	"BOM": {
+		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
+	"Employee": {
+		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
+	"User": {
+		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	}
+}
 
 # Scheduled Tasks
 # ---------------
