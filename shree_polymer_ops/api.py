@@ -354,7 +354,7 @@ def retry_transaction(log_name):
 	log.status = "In Progress"
 	log.save(ignore_permissions=True)
 	
-		return engine.execute()
+	return engine.execute()
 
 
 @frappe.whitelist()
