@@ -120,6 +120,7 @@ def get_console_bootstrap_data():
 		"items": get_items(),
 		"item_groups": get_item_groups(),
 		"boms": get_boms(),
+		"bom_items": get_bom_items(),
 		"warehouses": get_warehouses(),
 		"workstations": get_workstations(),
 		"operations": get_operations(),
@@ -394,7 +395,11 @@ def get_employees():
 def _get_fields(doctype, fields):
 	"""Filter fields that exist in the doctype, always including 'name'."""
 	meta = frappe.get_meta(doctype)
-	filtered = [f for f in fields if meta.has_field(f)]
+	# Standard fields that might not be in meta.fields but exist in DB
+	standard_fields = ["name", "parent", "parenttype", "parentfield", "idx", "creation", "modified"]
+	
+	filtered = [f for f in fields if meta.has_field(f) or f in standard_fields]
+	
 	if "name" not in filtered:
 		filtered.insert(0, "name")
 	return filtered
@@ -496,6 +501,14 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			bin_data.projected_qty,
 			item.valuation_rate,
 			{", ".join(batch_fields)},
+			(SELECT sed.mix_barcode FROM `tabStock Entry Detail` sed 
+			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
+			 AND sed.mix_barcode IS NOT NULL AND sed.mix_barcode != ''
+			 ORDER BY sed.creation DESC LIMIT 1) as sed_barcode,
+			(SELECT sed.spp_batch_number FROM `tabStock Entry Detail` sed 
+			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
+			 AND sed.spp_batch_number IS NOT NULL AND sed.spp_batch_number != ''
+			 ORDER BY sed.creation DESC LIMIT 1) as sed_spp_batch_no,
 			item.stock_uom,
 			item.has_batch_no,
 			item.item_group,
@@ -528,8 +541,17 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	# Processing
 	for record in snapshot:
 		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
-		if not has_spp_batch_no: record['spp_batch_no'] = None
-		if not has_barcode: record['barcode'] = None
+		
+		# Priority barcode: batch.barcode -> sed_barcode
+		if not record.get('barcode') and record.get('sed_barcode'):
+			record['barcode'] = record['sed_barcode']
+			
+		# Priority spp_batch_no: batch.spp_batch_no -> sed_spp_batch_no
+		if not record.get('spp_batch_no') and record.get('sed_spp_batch_no'):
+			record['spp_batch_no'] = record['sed_spp_batch_no']
+            
+		if not has_spp_batch_no and not record.get('spp_batch_no'): record['spp_batch_no'] = None
+		if not has_barcode and not record.get('barcode'): record['barcode'] = None
 	
 	checksum = hashlib.md5(frappe.as_json(snapshot).encode()).hexdigest()
 	
@@ -811,7 +833,15 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 			END as projected_qty,
 			sle.valuation_rate,
 			item.stock_uom,
-			item.has_batch_no
+			item.has_batch_no,
+			(SELECT sed.mix_barcode FROM `tabStock Entry Detail` sed 
+			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
+			 AND sed.mix_barcode IS NOT NULL AND sed.mix_barcode != ''
+			 ORDER BY sed.creation DESC LIMIT 1) as sed_barcode,
+			(SELECT sed.spp_batch_number FROM `tabStock Entry Detail` sed 
+			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
+			 AND sed.spp_batch_number IS NOT NULL AND sed.spp_batch_number != ''
+			 ORDER BY sed.creation DESC LIMIT 1) as sed_spp_batch_no
 			{batch_select}
 		FROM 
 			`tabStock Ledger Entry` sle
@@ -838,10 +868,18 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 		# Calculate available qty
 		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
 		
+		# Priority barcode: batch.barcode -> sed_barcode
+		if not record.get('barcode') and record.get('sed_barcode'):
+			record['barcode'] = record['sed_barcode']
+			
+		# Priority spp_batch_no: batch.spp_batch_no -> sed_spp_batch_no
+		if not record.get('spp_batch_no') and record.get('sed_spp_batch_no'):
+			record['spp_batch_no'] = record['sed_spp_batch_no']
+
 		# Ensure optional fields have None if not present
-		if not has_spp_batch_no:
+		if not has_spp_batch_no and not record.get('spp_batch_no'):
 			record['spp_batch_no'] = None
-		if not has_barcode:
+		if not has_barcode and not record.get('barcode'):
 			record['barcode'] = None
 	
 	return records
