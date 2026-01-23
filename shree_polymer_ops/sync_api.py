@@ -456,6 +456,7 @@ def get_item_details(item_code):
 # ============================================================================
 
 import hashlib
+import datetime
 from frappe.utils import now, add_to_date
 
 
@@ -501,14 +502,6 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			bin_data.projected_qty,
 			item.valuation_rate,
 			{", ".join(batch_fields)},
-			(SELECT sed.mix_barcode FROM `tabStock Entry Detail` sed 
-			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
-			 AND sed.mix_barcode IS NOT NULL AND sed.mix_barcode != ''
-			 ORDER BY sed.creation DESC LIMIT 1) as sed_barcode,
-			(SELECT sed.spp_batch_number FROM `tabStock Entry Detail` sed 
-			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
-			 AND sed.spp_batch_number IS NOT NULL AND sed.spp_batch_number != ''
-			 ORDER BY sed.creation DESC LIMIT 1) as sed_spp_batch_no,
 			item.stock_uom,
 			item.has_batch_no,
 			item.item_group,
@@ -538,10 +531,49 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	params = list(warehouses) + list(item_groups)
 	snapshot = frappe.db.sql(query, tuple(params), as_dict=True)
 	
+	# Bulk fetch barcodes/spp_batch_numbers from Stock Entry Detail for those batches
+	batch_nos = [r.batch_no for r in snapshot if r.batch_no]
+	sed_info_map = {}
+	if batch_nos:
+		# Process in chunks of 1000 to avoid SQL length limits
+		for i in range(0, len(batch_nos), 1000):
+			chunk = batch_nos[i:i+1000]
+			sed_info = frappe.db.sql(f"""
+				SELECT 
+					batch_no, mix_barcode, spp_batch_number, creation
+				FROM 
+					`tabStock Entry Detail`
+				WHERE 
+					batch_no IN ({", ".join(["%s"] * len(chunk))})
+					AND docstatus = 1
+					AND creation > DATE_SUB(NOW(), INTERVAL 12 MONTH)
+					AND (mix_barcode IS NOT NULL AND mix_barcode != ''
+						 OR spp_batch_number IS NOT NULL AND spp_batch_number != '')
+				ORDER BY creation DESC
+			""", tuple(chunk), as_dict=True)
+			
+			for row in sed_info:
+				if row.batch_no not in sed_info_map:
+					# Convert datetime to string before storing
+					if isinstance(row.creation, (datetime.date, datetime.datetime)):
+						row.creation = str(row.creation)
+					sed_info_map[row.batch_no] = row
+	
 	# Processing
 	for record in snapshot:
+		# Convert date/datetime to string for JSON serialization
+		for key, value in record.items():
+			if isinstance(value, (datetime.date, datetime.datetime)):
+				record[key] = str(value)
+				
 		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
 		
+		# Merge SED info
+		sed_data = sed_info_map.get(record.get('batch_no'))
+		if sed_data:
+			record['sed_barcode'] = sed_data.get('mix_barcode')
+			record['sed_spp_batch_no'] = sed_data.get('spp_batch_number')
+			
 		# Priority barcode: batch.barcode -> sed_barcode
 		if not record.get('barcode') and record.get('sed_barcode'):
 			record['barcode'] = record['sed_barcode']
@@ -789,6 +821,46 @@ def _get_current_bin_balance(item_code, warehouse, batch_no=None):
 	return results[0] if results else None
 
 
+def _get_batch_balance_via_bundle(item_code, warehouse, batch_no):
+	"""
+	Get stock balance for a specific batch using Serial and Batch Bundle system.
+	This is used in newer ERPNext versions where batch info is in Serial and Batch Entry.
+	
+	Args:
+		item_code: Item code
+		warehouse: Warehouse name
+		batch_no: Batch number
+		
+	Returns:
+		dict with actual_qty, reserved_qty, etc. or None
+	"""
+	# Query: Join SLE -> Serial and Batch Bundle -> Serial and Batch Entry
+	query = """
+		SELECT 
+			sle.item_code,
+			sle.warehouse,
+			sbe.batch_no,
+			SUM(sbe.qty) as actual_qty,
+			COALESCE(bin.reserved_qty, 0) as reserved_qty,
+			COALESCE(bin.projected_qty, 0) as projected_qty
+		FROM `tabStock Ledger Entry` sle
+		INNER JOIN `tabSerial and Batch Bundle` sabb 
+			ON sle.serial_and_batch_bundle = sabb.name
+		INNER JOIN `tabSerial and Batch Entry` sbe 
+			ON sabb.name = sbe.parent
+		LEFT JOIN `tabBin` bin 
+			ON bin.item_code = sle.item_code AND bin.warehouse = sle.warehouse
+		WHERE sle.item_code = %s
+		  AND sle.warehouse = %s
+		  AND sbe.batch_no = %s
+		  AND sle.is_cancelled = 0
+		GROUP BY sle.item_code, sle.warehouse, sbe.batch_no
+	"""
+	
+	result = frappe.db.sql(query, (item_code, warehouse, batch_no), as_dict=True)
+	return result[0] if result else None
+
+
 def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 	"""
 	Get current stock balance for all batches of an item-warehouse using Stock Ledger Entry aggregation.
@@ -833,15 +905,7 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 			END as projected_qty,
 			sle.valuation_rate,
 			item.stock_uom,
-			item.has_batch_no,
-			(SELECT sed.mix_barcode FROM `tabStock Entry Detail` sed 
-			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
-			 AND sed.mix_barcode IS NOT NULL AND sed.mix_barcode != ''
-			 ORDER BY sed.creation DESC LIMIT 1) as sed_barcode,
-			(SELECT sed.spp_batch_number FROM `tabStock Entry Detail` sed 
-			 WHERE sed.batch_no = sle.batch_no AND sed.docstatus = 1 
-			 AND sed.spp_batch_number IS NOT NULL AND sed.spp_batch_number != ''
-			 ORDER BY sed.creation DESC LIMIT 1) as sed_spp_batch_no
+			item.has_batch_no
 			{batch_select}
 		FROM 
 			`tabStock Ledger Entry` sle
@@ -864,10 +928,50 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 	
 	records = frappe.db.sql(query, (item_code, warehouse), as_dict=True)
 	
+	# Bulk fetch barcodes/spp_batch_numbers from Stock Entry Detail for those batches
+	batch_nos = [r.batch_no for r in records if r.batch_no]
+	sed_info_map = {}
+	if batch_nos:
+		# Process in chunks to avoid SQL length limits
+		for i in range(0, len(batch_nos), 1000):
+			chunk = batch_nos[i:i+1000]
+			sed_info = frappe.db.sql(f"""
+				SELECT 
+					batch_no, mix_barcode, spp_batch_number, creation
+				FROM 
+					`tabStock Entry Detail`
+				WHERE 
+					batch_no IN ({", ".join(["%s"] * len(chunk))})
+					AND docstatus = 1
+					AND creation > DATE_SUB(NOW(), INTERVAL 12 MONTH)
+					AND (mix_barcode IS NOT NULL AND mix_barcode != ''
+						 OR spp_batch_number IS NOT NULL AND spp_batch_number != '')
+				ORDER BY creation DESC
+			""", tuple(chunk), as_dict=True)
+			
+			for row in sed_info:
+				# Convert datetime to string before storing
+				if isinstance(row.creation, (datetime.date, datetime.datetime)):
+					row.creation = str(row.creation)
+				# Only store the latest entry for each batch_no
+				if row.batch_no not in sed_info_map or row.creation > sed_info_map[row.batch_no].creation:
+					sed_info_map[row.batch_no] = row
+	
 	for record in records:
+		# Convert date/datetime to string for JSON serialization
+		for key, value in record.items():
+			if isinstance(value, (datetime.date, datetime.datetime)):
+				record[key] = str(value)
+				
 		# Calculate available qty
 		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
 		
+		# Merge SED info
+		sed_data = sed_info_map.get(record.get('batch_no'))
+		if sed_data:
+			record['sed_barcode'] = sed_data.get('mix_barcode')
+			record['sed_spp_batch_no'] = sed_data.get('spp_batch_number')
+			
 		# Priority barcode: batch.barcode -> sed_barcode
 		if not record.get('barcode') and record.get('sed_barcode'):
 			record['barcode'] = record['sed_barcode']
@@ -903,3 +1007,117 @@ def _get_relevant_warehouses():
 	)
 	
 	return warehouses
+
+
+@frappe.whitelist()
+def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
+	"""
+	Smart stock sync: Combines Stock Entry Detail (barcodes) + Stock Ledger Entry (balances).
+	
+	This ensures all recent barcodes are synced to console, even if current stock is zero.
+	Operators will get "Out of Stock" instead of "Unknown Barcode" for valid labels.
+	
+	Args:
+		warehouse_filters: Optional list of warehouse names to filter
+		since_days: Number of days to look back for barcode history (default 30)
+		
+	Returns:
+		{
+			"timestamp": "2026-01-23 10:00:00",
+			"record_count": 1500,
+			"data": [...]
+		}
+	"""
+	import datetime
+	
+	warehouses = warehouse_filters or _get_relevant_warehouses()
+	if isinstance(warehouses, str):
+		warehouses = [warehouses]
+	
+	if not warehouses:
+		return {"timestamp": now(), "record_count": 0, "data": []}
+	
+	warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
+	
+	# Step 1: Get all recent barcoded entries from Stock Entry Detail
+	barcode_query = f"""
+		SELECT DISTINCT
+			SD.mix_barcode as barcode,
+			SD.spp_batch_number as spp_batch_no,
+			SD.batch_no,
+			SD.item_code,
+			SD.t_warehouse as warehouse,
+			I.item_name,
+			I.item_group,
+			I.stock_uom,
+			I.has_batch_no
+		FROM `tabStock Entry Detail` SD
+		INNER JOIN `tabStock Entry` SE ON SD.parent = SE.name
+		INNER JOIN `tabItem` I ON SD.item_code = I.name
+		WHERE SD.mix_barcode IS NOT NULL 
+		  AND SD.mix_barcode != ''
+		  AND SE.docstatus = 1
+		  AND SD.t_warehouse IN ({warehouse_placeholders})
+		  AND SD.creation > DATE_SUB(NOW(), INTERVAL %s DAY)
+		ORDER BY SD.creation DESC
+	"""
+	
+	params = list(warehouses) + [since_days]
+	barcode_data = frappe.db.sql(barcode_query, tuple(params), as_dict=True)
+	
+	print(f"📊 [Smart Sync] Found {len(barcode_data)} barcoded entries from last {since_days} days")
+	
+	# Step 2: Get current stock balances for these items
+	if barcode_data:
+		# Build list of unique (item_code, warehouse, batch_no) tuples
+		batch_keys = set()
+		for record in barcode_data:
+			batch_keys.add((record.item_code, record.warehouse, record.batch_no))
+		
+		print(f"🔍 [Smart Sync] Fetching balances for {len(batch_keys)} unique batches...")
+		
+		# Fetch stock balances using Serial and Batch Bundle system
+		stock_balances = {}
+		for item_code, warehouse, batch_no in batch_keys:
+			# Try new Serial and Batch Bundle system first
+			balance_via_bundle = _get_batch_balance_via_bundle(item_code, warehouse, batch_no)
+			if balance_via_bundle:
+				key = (item_code, warehouse, batch_no)
+				stock_balances[key] = balance_via_bundle
+			else:
+				# Fallback to old system if bundle returns nothing
+				balances = _get_all_batches_balance(item_code, warehouse, batch_no)
+				if balances:
+					key = (item_code, warehouse, batch_no)
+					stock_balances[key] = balances[0]
+		
+		# Step 3: Merge barcode data with stock balances
+		for record in barcode_data:
+			# Convert date/datetime to string
+			for key, value in record.items():
+				if isinstance(value, (datetime.date, datetime.datetime)):
+					record[key] = str(value)
+			
+			key = (record.item_code, record.warehouse, record.batch_no)
+			balance = stock_balances.get(key, {})
+			
+			# Set quantities (default to 0 if no stock)
+			record['actual_qty'] = balance.get('actual_qty', 0) or 0
+			record['reserved_qty'] = balance.get('reserved_qty', 0) or 0
+			record['available_qty'] = record['actual_qty'] - record['reserved_qty']
+			record['projected_qty'] = balance.get('projected_qty', 0) or 0
+			record['valuation_rate'] = balance.get('valuation_rate', 0) or 0
+			
+			# Batch expiry info (if available from balance query)
+			record['batch_expiry'] = balance.get('batch_expiry')
+			record['batch_manufacturing_date'] = balance.get('batch_manufacturing_date')
+	
+	print(f"✅ [Smart Sync] Prepared {len(barcode_data)} records for console sync")
+	
+	return {
+		"timestamp": now(),
+		"warehouse_count": len(warehouses),
+		"record_count": len(barcode_data),
+		"data": barcode_data,
+		"sync_mode": "smart"
+	}

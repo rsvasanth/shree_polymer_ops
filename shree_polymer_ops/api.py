@@ -156,27 +156,56 @@ class TransactionEngine:
 		elif isinstance(data, list):
 			return [self._resolve_placeholders(item) for item in data]
 		elif isinstance(data, str):
-			# Find all placeholders in format {{step_id.field}}
+			# Match all placeholders in the string
 			pattern = r'\{\{([^}]+)\}\}'
 			matches = re.findall(pattern, data)
 			
+			if not matches:
+				return data
+				
+			# If it's a single exact match (e.g., "{{qty}}"), return the raw value to preserve type
+			if len(matches) == 1 and data.strip() == "{{" + matches[0] + "}}":
+				match = matches[0]
+				parts = match.split('.')
+				root_key = parts[0]
+				
+				if root_key in self.step_results:
+					value = self.step_results[root_key]
+				elif root_key in self.context:
+					value = self.context[root_key]
+				elif root_key == 'context':
+					value = self.context
+				else:
+					frappe.throw(_("Reference not found: {0}").format(root_key))
+				
+				for part in parts[1:]:
+					if isinstance(value, dict):
+						value = value.get(part)
+					else:
+						value = getattr(value, part, None)
+				return value
+			
+			# For multiple placeholders or concatenated text, convert results to strings
 			for match in matches:
 				parts = match.split('.')
-				step_id = parts[0]
+				root_key = parts[0]
 				
-				if step_id not in self.step_results:
-					frappe.throw(_("Step result not found: {0}").format(step_id))
+				if root_key in self.step_results:
+					value = self.step_results[root_key]
+				elif root_key in self.context:
+					value = self.context[root_key]
+				elif root_key == 'context':
+					value = self.context
+				else:
+					frappe.throw(_("Reference not found: {0}").format(root_key))
 				
-				# Navigate nested fields
-				value = self.step_results[step_id]
 				for part in parts[1:]:
 					if isinstance(value, dict):
 						value = value.get(part)
 					else:
 						value = getattr(value, part, None)
 				
-				# Replace placeholder with value
-				data = data.replace("{{" + match + "}}", str(value))
+				data = data.replace("{{" + match + "}}", str(value) if value is not None else "")
 			
 			return data
 		else:
@@ -207,15 +236,30 @@ class TransactionEngine:
 			return self._get_doc(params)
 		elif action == "call_method":
 			return self._call_method(params)
+		elif action == "set_value":
+			return self._set_value(params)
 		else:
 			frappe.throw(_("Unknown action: {0}").format(action))
 	
 	def _create_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Create a new document."""
 		submit = params.pop('__submit', False)
+		run_methods = params.pop('__run_methods', [])
+		
 		doc = frappe.get_doc(params)
 		doc.insert(ignore_permissions=True)
 		
+		for method in run_methods:
+			if isinstance(method, str):
+				doc.run_method(method)
+			elif isinstance(method, dict):
+				m_name = method.get('method')
+				m_args = method.get('args', {})
+				doc.run_method(m_name, **m_args)
+		
+		if run_methods:
+			doc.save(ignore_permissions=True)
+			
 		if submit:
 			doc.submit()
 			
@@ -231,16 +275,40 @@ class TransactionEngine:
 		
 		return doc.as_dict()
 	
-	def _update_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
-		"""Update an existing document."""
+	def _set_value(self, params: Dict[str, Any]) -> Dict[str, Any]:
+		"""Set value directly in database."""
 		doctype = params.get('doctype')
 		name = params.get('name')
 		values = params.get('values', {})
 		
+		frappe.db.set_value(doctype, name, values)
+		
+		# Return the updated doc as dict
 		doc = frappe.get_doc(doctype, name)
-		for key, value in values.items():
-			setattr(doc, key, value)
-		doc.save(ignore_permissions=True)
+		return doc.as_dict()
+
+	def _update_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
+		"""Update an existing document."""
+		doctype = params.get('doctype')
+		name = params.get('name')
+		values = {k: v for k, v in params.get('values', {}).items() if not k.startswith('__')}
+		run_methods = params.get('__run_methods', [])
+		
+		doc = frappe.get_doc(doctype, name)
+		doc.update(values)
+		
+		if run_methods:
+			for method_info in run_methods:
+				if isinstance(method_info, str):
+					doc.run_method(method_info)
+				elif isinstance(method_info, dict):
+					doc.run_method(method_info.get('method'), **method_info.get('args', {}))
+			doc.save(ignore_permissions=True)
+		else:
+			doc.save(ignore_permissions=True)
+			
+		if params.get('__submit'):
+			doc.submit()
 		
 		return doc.as_dict()
 	
@@ -355,49 +423,3 @@ def retry_transaction(log_name):
 	log.save(ignore_permissions=True)
 	
 	return engine.execute()
-
-
-@frappe.whitelist()
-def process_mixing_payload(payload):
-	"""
-	Process Mixing Process Entry payload from console app.
-	Now using the template-driven architecture for flexibility.
-	"""
-	from shree_polymer_ops.api_dynamic import process_mixing_payload_dynamic
-	return process_mixing_payload_dynamic(payload)
-
-
-def _build_stock_entry_items(consumption_items, fg_item, fg_qty):
-	"""
-	Build stock entry items array for consumption and finished goods.
-	
-	Args:
-		consumption_items: List of scanned consumption items
-		fg_item: Finished goods item code
-		fg_qty: Finished goods quantity
-		
-	Returns:
-		list: Stock Entry Detail items
-	"""
-	items = []
-	
-	# Add consumption items (source)
-	for item in consumption_items:
-		items.append({
-			"item_code": item.get('item_code'),
-			"qty": item.get('qty'),
-			"batch_no": item.get('batch_no'),
-			"s_warehouse": "Stores - SPP",  # Source warehouse, can be dynamic
-			"t_warehouse": None  # Pure consumption
-		})
-	
-	# Add finished goods item (target)
-	items.append({
-		"item_code": fg_item,
-		"qty": fg_qty,
-		"is_finished_item": 1,
-		"s_warehouse": None,
-		"t_warehouse": "Finished Goods - SPP"  # Target warehouse, can be dynamic
-	})
-	
-	return items
