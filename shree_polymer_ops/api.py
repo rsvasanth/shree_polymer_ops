@@ -58,6 +58,9 @@ class TransactionEngine:
 			dict: Transaction result with status and details
 		"""
 		try:
+			# Start a savepoint to ensure we can rollback locally even if in an outer transaction
+			frappe.db.savepoint('mes_transaction')
+			
 			# Idempotency check
 			existing_log = self._check_existing_transaction()
 			if existing_log:
@@ -65,9 +68,6 @@ class TransactionEngine:
 			
 			# Create transaction log
 			self.log = self._create_log()
-			
-			# Begin database transaction
-			frappe.db.begin()
 			
 			# Execute each step in sequence
 			for idx, step in enumerate(self.sequence, start=1):
@@ -97,8 +97,8 @@ class TransactionEngine:
 			}
 			
 		except Exception as e:
-			# Rollback on any error
-			frappe.db.rollback()
+			# Rollback to savepoint on any error
+			frappe.db.rollback(save_point='mes_transaction')
 			
 			# Update log to failed
 			if self.log:
@@ -138,7 +138,7 @@ class TransactionEngine:
 			
 		log = frappe.get_doc(log_data)
 		log.insert(ignore_permissions=True)
-		frappe.db.commit()  # Commit log creation separately
+		# Removed frappe.db.commit() - log creation is now part of the main transaction
 		return log
 	
 	def _resolve_placeholders(self, data: Any) -> Any:
@@ -244,9 +244,23 @@ class TransactionEngine:
 	def _create_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Create a new document."""
 		submit = params.pop('__submit', False)
+		set_missing = params.pop('__set_missing_values', False)
 		run_methods = params.pop('__run_methods', [])
 		
 		doc = frappe.get_doc(params)
+		
+		if set_missing:
+			if doc.doctype == "Stock Entry":
+				for item in doc.items:
+					if not item.uom or not item.stock_uom:
+						item_info = frappe.db.get_value("Item", item.item_code, ["stock_uom"], as_dict=True)
+						if item_info:
+							if not item.uom: item.uom = item_info.stock_uom
+							if not item.stock_uom: item.stock_uom = item_info.stock_uom
+					if not item.conversion_factor:
+						item.conversion_factor = 1.0
+			doc.set_missing_values()
+			
 		doc.insert(ignore_permissions=True)
 		
 		for method in run_methods:
@@ -260,7 +274,9 @@ class TransactionEngine:
 		if run_methods:
 			doc.save(ignore_permissions=True)
 			
-		if submit:
+		# Handle cases where DocType hooks (like Stock Entry on_submit) 
+		# might have already submitted the document during insert()
+		if submit and doc.docstatus == 0:
 			doc.submit()
 			
 		return doc.as_dict()

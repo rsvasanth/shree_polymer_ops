@@ -59,12 +59,12 @@ def trigger_console_sync(doc, method=None):
 		"shree_polymer_ops.sync_api.notify_consoles",
 		doctype=doc.doctype,
 		docname=doc.name,
-		event=method,
+		sync_event=method,
 		now=frappe.flags.in_test
 	)
 
 
-def notify_consoles(doctype, docname, event):
+def notify_consoles(doctype, docname, sync_event):
 	"""Send POST requests to all active registered consoles."""
 	from frappe.integrations.utils import make_post_request
 	import json
@@ -78,7 +78,7 @@ def notify_consoles(doctype, docname, event):
 	payload = {
 		"doctype": doctype,
 		"docname": docname,
-		"event": event
+		"event": sync_event
 	}
 
 	for console_data in active_consoles:
