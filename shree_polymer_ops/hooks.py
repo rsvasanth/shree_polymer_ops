@@ -246,7 +246,7 @@ doc_events = {
 # export_python_type_annotations = True
 
 # Fixtures
-fixtures = ["Custom Field"]
+# fixtures = ["Custom Field"]
 
 # default_log_clearing_doctypes = {
 # 	"Logging DocType Name": 30  # days to retain logs
