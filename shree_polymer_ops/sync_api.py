@@ -166,13 +166,14 @@ def get_boms():
 	"""Get Bill of Materials with all manufacturing details."""
 	return frappe.get_all(
 		"BOM",
-		filters={"is_active": 1, "is_default": 1},
+		filters={"is_active": 1},
 		fields=[
 			"name", "item", "item_name", "quantity", "uom", "with_operations",
 			"routing", "allow_alternative_item", "transfer_material_against",
-			"rm_cost_as_per", "process_loss_percentage", "process_loss_qty"
+			"rm_cost_as_per", "process_loss_percentage", "process_loss_qty",
+			"is_default"
 		],
-		limit=2000
+		limit=5000
 	)
 
 
@@ -192,7 +193,7 @@ def get_bom_items(bom_name=None):
 		"BOM Item",
 		filters=filters,
 		fields=fields,
-		limit=10000
+		limit=100000
 	)
 
 
@@ -601,19 +602,6 @@ def get_stock_deltas(since_timestamp, warehouse_filters=None):
 	"""
 	Get only stock changes since last sync.
 	More efficient than full snapshot for regular updates.
-	
-	Args:
-		since_timestamp: Datetime string of last sync
-		warehouse_filters: List of warehouse names (optional)
-		
-	Returns:
-		{
-			"timestamp": "2026-01-20 11:00:00",
-			"since": "2026-01-20 10:59:30",
-			"changes": [...],
-			"has_changes": True,
-			"change_count": 15
-		}
 	"""
 	warehouses = warehouse_filters
 	if not warehouses:
@@ -631,6 +619,8 @@ def get_stock_deltas(since_timestamp, warehouse_filters=None):
 			"has_changes": False,
 			"change_count": 0
 		}
+	
+	warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
 	
 	# 1. Find changed entries from Stock Ledger (actual qty movements)
 	sle_query = f"""
@@ -660,10 +650,6 @@ def get_stock_deltas(since_timestamp, warehouse_filters=None):
 			"change_count": 0
 		}
 	
-	# Group by item-warehouse to optimize balance fetching
-	# We'll fetch all balances for the affected item-warehouse pairs in one go
-	affected_pairs = set((e.item_code, e.warehouse) for e in changed_entries)
-	
 	all_balances = []
 	for item_code, warehouse in affected_pairs:
 		# Use None for batch_no to get all batches for this pair
@@ -672,7 +658,7 @@ def get_stock_deltas(since_timestamp, warehouse_filters=None):
 			all_balances.extend(balances)
 			
 	return {
-		"timestamp": now(),
+		"timestamp": str(now()),
 		"since": since_timestamp,
 		"changes": all_balances,
 		"has_changes": len(all_balances) > 0,
@@ -1100,6 +1086,11 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 			
 			key = (record.item_code, record.warehouse, record.batch_no)
 			balance = stock_balances.get(key, {})
+			
+			# Ensure balance values are also serializable
+			for k, v in balance.items():
+				if isinstance(v, (datetime.date, datetime.datetime)):
+					balance[k] = str(v)
 			
 			# Set quantities (default to 0 if no stock)
 			record['actual_qty'] = balance.get('actual_qty', 0) or 0
