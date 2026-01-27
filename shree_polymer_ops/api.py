@@ -416,6 +416,18 @@ class TransactionEngine:
 		"""Update transaction log to Success status."""
 		self.log.status = "Success"
 		self.log.step_results = json.dumps(self.step_results, indent=2, default=str)
+		
+		# If reference is missing, try to set it from the last successful document action
+		if not self.log.reference_doctype or not self.log.reference_name:
+			last_doc = None
+			for result in self.step_results.values():
+				if isinstance(result, dict) and result.get("doctype") and result.get("name"):
+					last_doc = result
+			
+			if last_doc:
+				self.log.reference_doctype = last_doc["doctype"]
+				self.log.reference_name = last_doc["name"]
+
 		self.log.save(ignore_permissions=True)
 		frappe.db.commit()
 	
