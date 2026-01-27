@@ -164,7 +164,7 @@ def get_item_groups():
 
 def get_boms():
 	"""Get Bill of Materials with all manufacturing details."""
-	return frappe.get_all(
+	boms = frappe.get_all(
 		"BOM",
 		filters={"is_active": 1},
 		fields=[
@@ -175,6 +175,24 @@ def get_boms():
 		],
 		limit=5000
 	)
+	
+	# Fetch primary operation/workstation for each BOM
+	for bom in boms:
+		op_data = frappe.db.get_value(
+			"BOM Operation",
+			{"parent": bom.name},
+			["operation", "workstation"],
+			as_dict=True,
+			order_by="idx asc"
+		)
+		if op_data:
+			bom["operation"] = op_data.operation
+			bom["workstation"] = op_data.workstation
+		else:
+			bom["operation"] = None
+			bom["workstation"] = None
+			
+	return boms
 
 
 def get_bom_items(bom_name=None):
