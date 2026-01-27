@@ -64,17 +64,25 @@ class TransactionEngine:
 		Returns:
 			dict: Transaction result with status and details
 		"""
+		# 1. Create transaction log FIRST and commit it so it persists regardless of success/failure
 		try:
-			# Start a savepoint to ensure we can rollback locally even if in an outer transaction
+			self.log = self._create_log()
+			frappe.db.commit()
+		except Exception as log_error:
+			# If we can't even log, we should still try to proceed but this is a critical state
+			frappe.log_error(f"Failed to create MES Transaction Log: {str(log_error)}")
+			# We proceed without log if necessary, but the engine expects self.log
+			# For now, let's re-raise as the engine depends on the log for status tracking
+			raise
+
+		try:
+			# Start a savepoint for the BUSINESS logic
 			frappe.db.savepoint('mes_transaction')
 			
-			# Idempotency check
+			# Idempotency check (within transaction context)
 			existing_log = self._check_existing_transaction()
-			if existing_log:
-				frappe.throw(_("Transaction already in progress: {0}").format(existing_log.name))
-			
-			# Create transaction log
-			self.log = self._create_log()
+			if existing_log and existing_log != self.log.name:
+				frappe.throw(_("Transaction already in progress: {0}").format(existing_log))
 			
 			# Execute each step in sequence
 			for idx, step in enumerate(self.sequence, start=1):
@@ -91,10 +99,10 @@ class TransactionEngine:
 				# Store result for future steps
 				self.step_results[step_id] = result
 			
-			# Commit transaction
+			# Commit business transaction
 			frappe.db.commit()
 			
-			# Update log to success
+			# Update log to success (persists because of final commit or separate logic)
 			self._update_log_success()
 			
 			return {
@@ -104,14 +112,14 @@ class TransactionEngine:
 			}
 			
 		except Exception as e:
-			# Rollback to savepoint on any error
+			# Rollback BUSINESS logic to savepoint
 			frappe.db.rollback(save_point='mes_transaction')
 			
-			# Update log to failed
+			# Update log to failed (this will persist because we'll call commit or it's outside rollback)
 			if self.log:
 				self._update_log_failed(str(e))
 			
-			# Re-raise the exception
+			# Re-raise the exception for the caller
 			frappe.throw(str(e))
 	
 	def _check_existing_transaction(self):
@@ -145,7 +153,6 @@ class TransactionEngine:
 			
 		log = frappe.get_doc(log_data)
 		log.insert(ignore_permissions=True)
-		# Removed frappe.db.commit() - log creation is now part of the main transaction
 		return log
 	
 	def _resolve_placeholders(self, data: Any) -> Any:
