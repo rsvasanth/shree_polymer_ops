@@ -17,7 +17,7 @@ from typing import Dict, Any, List
 
 
 @frappe.whitelist()
-def process_transaction(payload):
+def process_transaction(payload=None):
 	"""
 	Main entry point for the Generic Transaction Engine.
 	
@@ -27,6 +27,13 @@ def process_transaction(payload):
 	Returns:
 		dict: Response with status, log_name, and results
 	"""
+	# Handle payload from either form_dict or request JSON body
+	if not payload:
+		payload = frappe.request.json.get('payload') if frappe.request.json else None
+	
+	if not payload:
+		frappe.throw("Payload is required")
+	
 	if isinstance(payload, str):
 		payload = json.loads(payload)
 	
