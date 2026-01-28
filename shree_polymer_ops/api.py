@@ -271,14 +271,33 @@ class TransactionEngine:
 	
 	def _create_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Create a new document."""
+		# Determination of submission intent
 		submit = params.pop('__submit', False)
+		# Explicitly pop docstatus to prevent premature submission during get_doc/insert
+		docstatus_in_params = params.pop('docstatus', 0)
+		if docstatus_in_params == 1:
+			submit = True
+			
 		set_missing = params.pop('__set_missing_values', False)
 		run_methods = params.pop('__run_methods', [])
 		
 		doc = frappe.get_doc(params)
 		
+		# v15 Compatibility: Ensure we insert with docstatus 0
+		doc.docstatus = 0
+		for d in doc.get_all_children():
+			d.docstatus = 0
+			
+		# User Recommendation: Reset use_serial_batch_fields to allow bundle priority
+		if doc.doctype == "Stock Entry":
+			try:
+				doc.use_serial_batch_fields = 0
+			except Exception:
+				pass
+		
 		if set_missing:
 			if doc.doctype == "Stock Entry":
+				# Ensure mandatory fields are set before set_missing_values
 				for item in doc.items:
 					if not item.uom or not item.stock_uom:
 						item_info = frappe.db.get_value("Item", item.item_code, ["stock_uom"], as_dict=True)
@@ -289,6 +308,10 @@ class TransactionEngine:
 						item.conversion_factor = 1.0
 			doc.set_missing_values()
 			
+		# Aggressive cleanup before insert: 
+		# If the payload already has SABBs or if set_missing_values created them,
+		# we MUST clear the legacy fields to avoid the v15 validation error.
+		self._clear_legacy_stock_fields(doc)
 		doc.insert(ignore_permissions=True)
 		
 		for method in run_methods:
@@ -302,12 +325,38 @@ class TransactionEngine:
 		if run_methods:
 			doc.save(ignore_permissions=True)
 			
-		# Handle cases where DocType hooks (like Stock Entry on_submit) 
-		# might have already submitted the document during insert()
-		if submit and doc.docstatus == 0:
+		# Handle explicit submission
+		if submit:
+			# Reload doc from database to get latest state (including any bundles created during insert)
+			if doc.doctype == "Stock Entry":
+				doc.reload()
+			self._clear_legacy_stock_fields(doc)
+			# Log for debugging (safely)
+			if hasattr(doc, 'items'):
+				for item in doc.items:
+					frappe.logger().debug(f"DEBUG SABB: item={item.item_code}, bundle={getattr(item, 'serial_and_batch_bundle', 'N/A')}, batch={getattr(item, 'batch_no', 'N/A')}")
 			doc.submit()
 			
 		return doc.as_dict()
+
+	def _clear_legacy_stock_fields(self, doc):
+		"""Helper to clear batch_no/serial_no if SABB is already linked."""
+		# In ERPNext v15, providing both batch_no and serial_and_batch_bundle 
+		# triggers a ValidationError "has already created. Please remove..."
+		if doc.doctype in ["Stock Entry", "Purchase Receipt", "Delivery Note"]:
+			for item in doc.items:
+				# If any bundle is linked, ALWAYS clear batch/serial fields
+				if item.get("serial_and_batch_bundle"):
+					item.batch_no = None
+					item.serial_no = None
+					item.use_serial_batch_fields = 0
+					# Persist to database immediately
+					if item.name:
+						item.db_set({
+							'batch_no': None,
+							'serial_no': None,
+							'use_serial_batch_fields': 0
+						}, update_modified=False)
 	
 	def _submit_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Submit an existing document."""
