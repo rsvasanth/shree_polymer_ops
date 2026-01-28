@@ -391,13 +391,18 @@ def get_users():
 			filters={"parent": user.name},
 			pluck="role"
 		)
+		
+		# Fetch password hash for synchronization (Careful: __Auth has no 'modified' column)
+		password_hash = frappe.db.get_value("__Auth", {"doctype": "User", "name": user.name, "fieldname": "password"}, "password", order_by=None)
+		
 		if roles:
 			result.append({
 				"name": user.name,
 				"full_name": user.full_name,
 				"email": user.email,
 				"user_image": user.user_image,
-				"roles": roles
+				"roles": roles,
+				"password_hash": password_hash
 			})
 	return result
 
