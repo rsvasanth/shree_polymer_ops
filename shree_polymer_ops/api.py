@@ -66,23 +66,33 @@ class TransactionEngine:
 		"""
 		# 1. Create transaction log FIRST and commit it so it persists regardless of success/failure
 		try:
+			# Idempotency check BEFORE creating a new log
+			existing_log = self._check_existing_transaction()
+			if existing_log:
+				if existing_log.status == "Success":
+					# Return previous success results
+					return {
+						"status": "success",
+						"log_name": existing_log.name,
+						"results": json.loads(existing_log.step_results) if existing_log.step_results else {},
+						"was_idempotent": True
+					}
+				elif existing_log.status == "In Progress":
+					frappe.throw(_("Transaction already in progress: {0}").format(existing_log.name))
+
 			self.log = self._create_log()
 			frappe.db.commit()
 		except Exception as log_error:
 			# If we can't even log, we should still try to proceed but this is a critical state
-			frappe.log_error(f"Failed to create MES Transaction Log: {str(log_error)}")
-			# We proceed without log if necessary, but the engine expects self.log
-			# For now, let's re-raise as the engine depends on the log for status tracking
+			if not isinstance(log_error, frappe.ValidationError):
+				frappe.log_error(f"Failed to create MES Transaction Log: {str(log_error)}")
+			
+			# Re-raise to prevent un-logged transactions
 			raise
 
 		try:
 			# Start a savepoint for the BUSINESS logic
 			frappe.db.savepoint('mes_transaction')
-			
-			# Idempotency check (within transaction context)
-			existing_log = self._check_existing_transaction()
-			if existing_log and existing_log != self.log.name:
-				frappe.throw(_("Transaction already in progress: {0}").format(existing_log))
 			
 			# Execute each step in sequence
 			for idx, step in enumerate(self.sequence, start=1):
@@ -123,18 +133,22 @@ class TransactionEngine:
 			frappe.throw(str(e))
 	
 	def _check_existing_transaction(self):
-		"""Check for existing in-progress transaction with same reference."""
+		"""Check for existing transaction with same reference."""
 		if not self.reference_name:
 			return None
 			
-		return frappe.db.get_value(
+		logs = frappe.get_all(
 			"MES Transaction Log",
-			{
+			filters={
 				"reference_name": self.reference_name,
-				"status": "In Progress"
+				"status": ["in", ["Success", "In Progress"]]
 			},
-			"name"
+			fields=["name", "status", "step_results"],
+			order_by="creation desc",
+			limit=1
 		)
+
+		return logs[0] if logs else None
 	
 	def _create_log(self):
 		"""Create a new MES Transaction Log entry."""
