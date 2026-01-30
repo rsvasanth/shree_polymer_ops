@@ -1,0 +1,184 @@
+{
+    "actions": [],
+    "allow_rename": 0,
+    "autoname": "format:OPSYNC-{YYYY}-{#####}",
+    "creation": "2026-01-30 08:30:00",
+    "doctype": "DocType",
+    "editable_grid": 1,
+    "engine": "InnoDB",
+    "field_order": [
+        "request_info_section",
+        "request_type",
+        "console_id",
+        "console_name",
+        "column_break_info",
+        "status",
+        "request_timestamp",
+        "client_ip",
+        "response_section",
+        "record_count",
+        "warehouse_count",
+        "column_break_response",
+        "response_time_ms",
+        "data_size_kb",
+        "details_section",
+        "sync_mode",
+        "since_timestamp",
+        "column_break_details",
+        "warehouses_requested",
+        "error_section",
+        "error_message"
+    ],
+    "fields": [
+        {
+            "fieldname": "request_info_section",
+            "fieldtype": "Section Break",
+            "label": "Request Info"
+        },
+        {
+            "fieldname": "request_type",
+            "fieldtype": "Select",
+            "in_list_view": 1,
+            "in_standard_filter": 1,
+            "label": "Request Type",
+            "options": "Smart Snapshot\nFull Snapshot\nDelta\nBootstrap\nPing",
+            "reqd": 1
+        },
+        {
+            "fieldname": "console_id",
+            "fieldtype": "Data",
+            "in_list_view": 1,
+            "in_standard_filter": 1,
+            "label": "Console ID"
+        },
+        {
+            "fieldname": "console_name",
+            "fieldtype": "Data",
+            "label": "Console Name"
+        },
+        {
+            "fieldname": "column_break_info",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "status",
+            "fieldtype": "Select",
+            "in_list_view": 1,
+            "in_standard_filter": 1,
+            "label": "Status",
+            "options": "Success\nFailed\nIn Progress",
+            "reqd": 1
+        },
+        {
+            "fieldname": "request_timestamp",
+            "fieldtype": "Datetime",
+            "in_list_view": 1,
+            "label": "Request Timestamp",
+            "reqd": 1
+        },
+        {
+            "fieldname": "client_ip",
+            "fieldtype": "Data",
+            "label": "Client IP"
+        },
+        {
+            "fieldname": "response_section",
+            "fieldtype": "Section Break",
+            "label": "Response Stats"
+        },
+        {
+            "fieldname": "record_count",
+            "fieldtype": "Int",
+            "in_list_view": 1,
+            "label": "Record Count"
+        },
+        {
+            "fieldname": "warehouse_count",
+            "fieldtype": "Int",
+            "label": "Warehouse Count"
+        },
+        {
+            "fieldname": "column_break_response",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "response_time_ms",
+            "fieldtype": "Int",
+            "in_list_view": 1,
+            "label": "Response Time (ms)"
+        },
+        {
+            "fieldname": "data_size_kb",
+            "fieldtype": "Float",
+            "label": "Data Size (KB)",
+            "precision": "2"
+        },
+        {
+            "fieldname": "details_section",
+            "fieldtype": "Section Break",
+            "label": "Request Details"
+        },
+        {
+            "fieldname": "sync_mode",
+            "fieldtype": "Data",
+            "label": "Sync Mode"
+        },
+        {
+            "fieldname": "since_timestamp",
+            "fieldtype": "Datetime",
+            "label": "Since Timestamp"
+        },
+        {
+            "fieldname": "column_break_details",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "warehouses_requested",
+            "fieldtype": "Small Text",
+            "label": "Warehouses Requested"
+        },
+        {
+            "fieldname": "error_section",
+            "fieldtype": "Section Break",
+            "collapsible": 1,
+            "collapsible_depends_on": "error_message",
+            "label": "Error Details"
+        },
+        {
+            "fieldname": "error_message",
+            "fieldtype": "Text",
+            "label": "Error Message"
+        }
+    ],
+    "index_web_pages_for_search": 1,
+    "links": [],
+    "modified": "2026-01-30 08:30:00",
+    "modified_by": "Administrator",
+    "module": "Shree Polymer Ops",
+    "name": "Ops Sync Request Log",
+    "naming_rule": "Expression",
+    "owner": "Administrator",
+    "permissions": [
+        {
+            "create": 1,
+            "delete": 1,
+            "email": 1,
+            "export": 1,
+            "print": 1,
+            "read": 1,
+            "report": 1,
+            "role": "System Manager",
+            "share": 1,
+            "write": 1
+        },
+        {
+            "read": 1,
+            "report": 1,
+            "role": "Manufacturing User"
+        }
+    ],
+    "sort_field": "creation",
+    "sort_order": "DESC",
+    "states": [],
+    "track_changes": 0
+}
