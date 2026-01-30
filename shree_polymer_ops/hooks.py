@@ -149,6 +149,10 @@ doc_events = {
 	},
 	"User": {
 		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
+	"Stock Entry": {
+		"on_submit": "shree_polymer_ops.sync_api.trigger_console_sync",
+		"on_cancel": "shree_polymer_ops.sync_api.trigger_console_sync"
 	}
 }
 
