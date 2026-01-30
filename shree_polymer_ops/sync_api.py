@@ -116,23 +116,58 @@ def get_console_bootstrap_data():
 	Returns:
 		dict: Complete manufacturing master data
 	"""
-	return {
-		"items": get_items(),
-		"item_groups": get_item_groups(),
-		"boms": get_boms(),
-		"bom_items": get_bom_items(),
-		"warehouses": get_warehouses(),
-		"workstations": get_workstations(),
-		"operations": get_operations(),
-		"routing": get_routing(),
-		"uoms": get_uoms(),
-		"quality_inspection_templates": get_quality_templates(),
-		"batch_settings": get_batch_settings(),
-		"open_work_orders": get_open_work_orders(),
-		"open_delivery_notes": get_open_delivery_notes(),
-		"users": get_users(),
-		"employees": get_employees()
-	}
+	import time
+	import sys
+	from shree_polymer_ops.shree_polymer_ops.doctype.ops_sync_request_log.ops_sync_request_log import log_sync_request
+	
+	start_time = time.time()
+	
+	try:
+		data = {
+			"items": get_items(),
+			"item_groups": get_item_groups(),
+			"boms": get_boms(),
+			"bom_items": get_bom_items(),
+			"warehouses": get_warehouses(),
+			"workstations": get_workstations(),
+			"operations": get_operations(),
+			"routing": get_routing(),
+			"uoms": get_uoms(),
+			"quality_inspection_templates": get_quality_templates(),
+			"batch_settings": get_batch_settings(),
+			"open_work_orders": get_open_work_orders(),
+			"open_delivery_notes": get_open_delivery_notes(),
+			"users": get_users(),
+			"employees": get_employees()
+		}
+		
+		# Calculate metrics
+		record_count = sum(len(v) for v in data.values() if isinstance(v, list))
+		response_time_ms = int((time.time() - start_time) * 1000)
+		data_size_kb = sys.getsizeof(str(data)) / 1024
+		
+		# Log success
+		log_sync_request(
+			request_type="Bootstrap",
+			status="Success",
+			record_count=record_count,
+			response_time_ms=response_time_ms,
+			data_size_kb=round(data_size_kb, 2)
+		)
+		
+		return data
+		
+	except Exception as e:
+		response_time_ms = int((time.time() - start_time) * 1000)
+		log_sync_request(
+			request_type="Bootstrap",
+			status="Failed",
+			response_time_ms=response_time_ms,
+			error_message=str(e)
+		)
+		frappe.log_error(f"Console bootstrap failed: {str(e)}", "Sync API Error")
+		raise
+
 
 
 def get_items():
@@ -626,67 +661,120 @@ def get_stock_deltas(since_timestamp, warehouse_filters=None):
 	Get only stock changes since last sync.
 	More efficient than full snapshot for regular updates.
 	"""
-	warehouses = warehouse_filters
-	if not warehouses:
-		warehouses = _get_relevant_warehouses()
+	import time
+	import sys
+	from shree_polymer_ops.shree_polymer_ops.doctype.ops_sync_request_log.ops_sync_request_log import log_sync_request
 	
-	# Ensure warehouses is a list
-	if isinstance(warehouses, str):
-		warehouses = [warehouses]
+	start_time = time.time()
 	
-	if not warehouses:
+	try:
+		warehouses = warehouse_filters
+		if not warehouses:
+			warehouses = _get_relevant_warehouses()
+		
+		# Ensure warehouses is a list
+		if isinstance(warehouses, str):
+			warehouses = [warehouses]
+		
+		if not warehouses:
+			# Log empty
+			log_sync_request(
+				request_type="Delta",
+				status="Success",
+				record_count=0,
+				response_time_ms=int((time.time() - start_time) * 1000),
+				sync_mode="delta"
+			)
+			return {
+				"timestamp": now(),
+				"since": since_timestamp,
+				"changes": [],
+				"has_changes": False,
+				"change_count": 0
+			}
+		
+		warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
+		
+		# 1. Find changed entries from Stock Ledger (actual qty movements)
+		sle_query = f"""
+			SELECT DISTINCT item_code, warehouse
+			FROM `tabStock Ledger Entry`
+			WHERE modified >= %s AND warehouse IN ({warehouse_placeholders}) AND is_cancelled = 0
+		"""
+		
+		# 2. Find changed entries from Bin (reserved/projected qty changes)
+		bin_query = f"""
+			SELECT DISTINCT item_code, warehouse
+			FROM `tabBin`
+			WHERE modified >= %s AND warehouse IN ({warehouse_placeholders})
+		"""
+		
+		sle_changes = frappe.db.sql(sle_query, (since_timestamp, *warehouses), as_dict=True)
+		bin_changes = frappe.db.sql(bin_query, (since_timestamp, *warehouses), as_dict=True)
+		
+		affected_pairs = set((e.item_code, e.warehouse) for e in sle_changes + bin_changes)
+		
+		if not affected_pairs:
+			# Log no changes
+			log_sync_request(
+				request_type="Delta",
+				status="Success",
+				record_count=0,
+				response_time_ms=int((time.time() - start_time) * 1000),
+				sync_mode="delta",
+				since_timestamp=since_timestamp
+			)
+			return {
+				"timestamp": now(),
+				"since": since_timestamp,
+				"changes": [],
+				"has_changes": False,
+				"change_count": 0
+			}
+		
+		all_balances = []
+		for item_code, warehouse in affected_pairs:
+			# Use None for batch_no to get all batches for this pair
+			balances = _get_all_batches_balance(item_code, warehouse)
+			if balances:
+				all_balances.extend(balances)
+		
+		# Calculate metrics
+		response_time_ms = int((time.time() - start_time) * 1000)
+		data_size_kb = sys.getsizeof(str(all_balances)) / 1024
+		
+		# Log success
+		log_sync_request(
+			request_type="Delta",
+			status="Success",
+			record_count=len(all_balances),
+			warehouse_count=len(warehouses),
+			response_time_ms=response_time_ms,
+			data_size_kb=round(data_size_kb, 2),
+			sync_mode="delta",
+			since_timestamp=since_timestamp
+		)
+		
 		return {
-			"timestamp": now(),
+			"timestamp": str(now()),
 			"since": since_timestamp,
-			"changes": [],
-			"has_changes": False,
-			"change_count": 0
+			"changes": all_balances,
+			"has_changes": len(all_balances) > 0,
+			"change_count": len(all_balances)
 		}
-	
-	warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
-	
-	# 1. Find changed entries from Stock Ledger (actual qty movements)
-	sle_query = f"""
-		SELECT DISTINCT item_code, warehouse
-		FROM `tabStock Ledger Entry`
-		WHERE modified >= %s AND warehouse IN ({warehouse_placeholders}) AND is_cancelled = 0
-	"""
-	
-	# 2. Find changed entries from Bin (reserved/projected qty changes)
-	bin_query = f"""
-		SELECT DISTINCT item_code, warehouse
-		FROM `tabBin`
-		WHERE modified >= %s AND warehouse IN ({warehouse_placeholders})
-	"""
-	
-	sle_changes = frappe.db.sql(sle_query, (since_timestamp, *warehouses), as_dict=True)
-	bin_changes = frappe.db.sql(bin_query, (since_timestamp, *warehouses), as_dict=True)
-	
-	affected_pairs = set((e.item_code, e.warehouse) for e in sle_changes + bin_changes)
-	
-	if not affected_pairs:
-		return {
-			"timestamp": now(),
-			"since": since_timestamp,
-			"changes": [],
-			"has_changes": False,
-			"change_count": 0
-		}
-	
-	all_balances = []
-	for item_code, warehouse in affected_pairs:
-		# Use None for batch_no to get all batches for this pair
-		balances = _get_all_batches_balance(item_code, warehouse)
-		if balances:
-			all_balances.extend(balances)
-			
-	return {
-		"timestamp": str(now()),
-		"since": since_timestamp,
-		"changes": all_balances,
-		"has_changes": len(all_balances) > 0,
-		"change_count": len(all_balances)
-	}
+		
+	except Exception as e:
+		response_time_ms = int((time.time() - start_time) * 1000)
+		log_sync_request(
+			request_type="Delta",
+			status="Failed",
+			response_time_ms=response_time_ms,
+			error_message=str(e),
+			since_timestamp=since_timestamp
+		)
+		frappe.log_error(f"Stock delta sync failed: {str(e)}", "Sync API Error")
+		raise
+
 
 
 @frappe.whitelist()
