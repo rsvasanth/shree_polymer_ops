@@ -8,8 +8,10 @@ Provides optimized data endpoints for console offline caching.
 Based on ERPNext Manufacturing Dependencies Research.
 """
 
-from __future__ import unicode_literals
 import frappe
+import time
+import sys
+import json
 
 
 @frappe.whitelist()
@@ -67,12 +69,11 @@ def trigger_console_sync(doc, method=None):
 def notify_consoles(doctype, docname, sync_event):
 	"""Send POST requests to all active registered consoles."""
 	from frappe.integrations.utils import make_post_request
-	import json
 
 	active_consoles = frappe.get_all(
 		"Console Registry", 
 		filters={"is_active": 1}, 
-		fields=["name", "instance_id", "console_url"]
+		fields=["name", "instance_id", "console_url", "console_name"]
 	)
 
 	payload = {
@@ -80,8 +81,26 @@ def notify_consoles(doctype, docname, sync_event):
 		"docname": docname,
 		"event": sync_event
 	}
+	
+	payload_json = json.dumps(payload)
+	data_size = sys.getsizeof(payload_json) / 1024.0
 
 	for console_data in active_consoles:
+		start_time = time.time()
+		log = frappe.get_doc({
+			"doctype": "Ops Sync Request Log",
+			"request_type": "Real-time Notification",
+			"direction": "Outbound",
+			"console_id": console_data.instance_id,
+			"console_name": console_data.console_name,
+			"request_timestamp": frappe.utils.now(),
+			"status": "In Progress",
+			"data_size_kb": data_size,
+			"error_message": f"Trigger: {doctype} {docname} ({sync_event})"
+		})
+		log.insert(ignore_permissions=True)
+		frappe.db.commit()
+
 		console = frappe.get_doc("Console Registry", console_data.name)
 		try:
 			# Target endpoint on the console (whitelisted method)
@@ -96,11 +115,21 @@ def notify_consoles(doctype, docname, sync_event):
 			# Note: We send the secret in a header for verification
 			make_post_request(url, headers=headers, data=payload)
 			
+			log.status = "Success"
+			log.response_time_ms = int((time.time() - start_time) * 1000)
+			log.save(ignore_permissions=True)
+
 			console.last_ping_time = frappe.utils.now()
 			console.connection_status = "Online"
 			console.save(ignore_permissions=True)
 		except Exception as e:
 			print(f"❌ Failed to notify console {console.instance_id}: {str(e)}")
+			
+			log.status = "Failed"
+			log.error_message = str(e)
+			log.response_time_ms = int((time.time() - start_time) * 1000)
+			log.save(ignore_permissions=True)
+
 			console.connection_status = "Offline"
 			console.save(ignore_permissions=True)
 
