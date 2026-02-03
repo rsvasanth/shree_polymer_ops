@@ -118,6 +118,15 @@ class TransactionEngine:
 				# Resolve placeholders (e.g., {{step_1.name}})
 				resolved_params = self._resolve_placeholders(params)
 				
+				# Debug Log: Capture resolved parameters for each step
+				frappe.log_error(
+					title=f"TransactionEngine Step: {step_id}",
+					message=frappe.as_json({
+						"action": action,
+						"params": resolved_params
+					})
+				)
+				
 				# Execute action and store results
 				result = self._execute_action(action, resolved_params)
 				self.step_results[step_id] = result
@@ -310,6 +319,14 @@ class TransactionEngine:
 		# Specialized logic for Stock Entry (Batch mapping, etc.)
 		if doc.doctype == "Stock Entry":
 			self._process_stock_entry_pre_save(doc)
+			# Specialized Log for Stock Entry structure before save
+			frappe.log_error(
+				title="TransactionEngine Stock Entry Data",
+				message=frappe.as_json({
+					"doc_name": doc.name,
+					"items": [d.as_dict() for d in doc.items]
+				})
+			)
 		
 		if set_missing:
 			if doc.doctype == "Stock Entry":
@@ -341,27 +358,72 @@ class TransactionEngine:
 	def _process_stock_entry_pre_save(self, doc):
 		"""
 		Apply project-specific batch mapping and identification for Stock Entry.
+		
+		For Consumed items (RM):
+		- If the provided batch_no is invalid for the item, tries to resolve the 
+		  correct ERPNext batch name using the mix_barcode or spp_batch_number.
+		- This is critical for Master Batches which obtain a new unique batch 
+		  name during their own production that differs from their mix barcode.
 		"""
 		try:
 			for item in doc.items:
-				# Produced (FG): Target wh, no Source wh
+				# Identify if produced or consumed
 				is_produced = bool(item.get("t_warehouse") and not item.get("s_warehouse"))
-				# Consumed (RM): Source wh, no Target wh
 				is_consumed = bool(item.get("s_warehouse") and not item.get("t_warehouse"))
 				
 				if is_produced:
-					# Produced items MUST have self-generated batches
+					# Produced items MUST have self-generated batches in step 3. 
+					# We clear them to avoid v15 SABB conflicts.
 					item.batch_no = None
 					item.use_serial_batch_fields = 0
 				elif is_consumed:
-					# RM items use scanned barcodes for batch_no
-					if not item.get("batch_no"):
-						item.batch_no = item.get("mix_barcode") or item.get("spp_batch_number")
+					# RM items: Validate and resolve batch
+					barcode = item.get("mix_barcode") or item.get("spp_batch_number")
+					current_batch = item.get("batch_no")
+					
+					# 1. If batch_no is missing or invalid for this item_code, resolve it
+					if not self._is_valid_batch(item.item_code, current_batch):
+						resolved = self._resolve_batch_from_barcode(item.item_code, barcode)
+						if resolved:
+							item.batch_no = resolved
+						elif self._is_valid_batch(item.item_code, barcode):
+							item.batch_no = barcode
+						else:
+							# No valid batch identifier found. 
+							# We clear it to let ERPNext fail with a clear msg if mandatory,
+							# or try to pick one automatically during set_missing_values.
+							item.batch_no = None
 							
-					if item.get("batch_no") or item.get("serial_no"):
+					if item.get("batch_no"):
 						item.use_serial_batch_fields = 1
-		except Exception:
-			pass
+		except Exception as e:
+			frappe.log_error(title="TransactionEngine Stock Entry Pre-Save Error", message=str(e))
+
+	def _is_valid_batch(self, item_code: str, batch_no: str) -> bool:
+		"""Check if a batch exists and belongs to the specified item."""
+		if not batch_no:
+			return False
+		return frappe.db.exists("Batch", {"name": batch_no, "item": item_code})
+
+	def _resolve_batch_from_barcode(self, item_code: str, barcode: str) -> str:
+		"""
+		Find the latest ERPNext batch name for an item based on its custom barcode.
+		Searches previous successful 'Manufacture' Stock Entries.
+		"""
+		if not barcode:
+			return None
+			
+		return frappe.db.get_value(
+			"Stock Entry Detail",
+			{
+				"item_code": item_code,
+				"mix_barcode": barcode,
+				"is_finished_item": 1,
+				"docstatus": 1
+			},
+			"batch_no",
+			order_by="creation desc"
+		)
 
 	def _fix_missing_stock_entry_fields(self, doc):
 		"""
