@@ -295,13 +295,14 @@ class TransactionEngine:
 				doc.use_serial_batch_fields = 1
 				for item in doc.items:
 					# Map from console-specific barcode fields if batch_no is missing
-					if not item.get("batch_no"):
+					# ONLY for raw materials (non-finished items)
+					if not item.get("batch_no") and not item.get("is_finished_item"):
 						if item.get("mix_barcode"):
 							item.batch_no = item.get("mix_barcode")
 						elif item.get("spp_batch_number"):
 							item.batch_no = item.get("spp_batch_number")
 							
-					if item.get("batch_no") or item.get("serial_no"):
+					if (item.get("batch_no") or item.get("serial_no")) and not item.get("is_finished_item"):
 						item.use_serial_batch_fields = 1
 			except Exception:
 				pass
