@@ -294,16 +294,21 @@ class TransactionEngine:
 				# Set to 1 to allow direct batch_no assignment from payload
 				doc.use_serial_batch_fields = 1
 				for item in doc.items:
-					# Map from console-specific barcode fields if batch_no is missing
-					# ONLY for raw materials (non-finished items)
-					if not item.get("batch_no") and not item.get("is_finished_item"):
-						if item.get("mix_barcode"):
-							item.batch_no = item.get("mix_barcode")
-						elif item.get("spp_batch_number"):
-							item.batch_no = item.get("spp_batch_number")
-							
-					if (item.get("batch_no") or item.get("serial_no")) and not item.get("is_finished_item"):
-						item.use_serial_batch_fields = 1
+					if item.get("is_finished_item"):
+						# Clear batch_no for finished items to ensure ERPNext generates/handles it
+						item.batch_no = None
+						item.use_serial_batch_fields = 0
+					else:
+						# Map from console-specific barcode fields if batch_no is missing
+						# ONLY for raw materials (non-finished items)
+						if not item.get("batch_no"):
+							if item.get("mix_barcode"):
+								item.batch_no = item.get("mix_barcode")
+							elif item.get("spp_batch_number"):
+								item.batch_no = item.get("spp_batch_number")
+								
+						if item.get("batch_no") or item.get("serial_no"):
+							item.use_serial_batch_fields = 1
 			except Exception:
 				pass
 		
