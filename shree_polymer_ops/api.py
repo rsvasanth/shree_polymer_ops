@@ -291,17 +291,19 @@ class TransactionEngine:
 		# User Recommendation: Allow batch_no priority by enabling use_serial_batch_fields
 		if doc.doctype == "Stock Entry":
 			try:
-				# Set to 1 to allow direct batch_no assignment from payload
-				doc.use_serial_batch_fields = 1
+				# Aggressively identify and handle items
 				for item in doc.items:
-					if item.get("is_finished_item") or item.get("t_warehouse"):
-						# Clear batch_no for finished items (or anything going into a warehouse)
-						# to ensure ERPNext generates/handles it automatically
+					# A produced item (finished good) has a Target Warehouse but usually no Source Warehouse
+					is_produced = bool(item.get("t_warehouse") and not item.get("s_warehouse"))
+					# A consumption item (raw material) has a Source Warehouse but usually no Target Warehouse
+					is_consumed = bool(item.get("s_warehouse") and not item.get("t_warehouse"))
+					
+					if is_produced:
+						# Clear batch_no for items being produced to ensure ERPNext handles it
 						item.batch_no = None
 						item.use_serial_batch_fields = 0
-					else:
-						# Map from console-specific barcode fields if batch_no is missing
-						# ONLY for raw materials (non-finished items)
+					elif is_consumed:
+						# Map scanned barcodes to batch_no for consumption items ONLY
 						if not item.get("batch_no"):
 							if item.get("mix_barcode"):
 								item.batch_no = item.get("mix_barcode")
@@ -363,15 +365,15 @@ class TransactionEngine:
 		# triggers a ValidationError "has already created. Please remove..."
 		if doc.doctype in ["Stock Entry", "Purchase Receipt", "Delivery Note"]:
 			for item in doc.items:
-				# 1. ERPrext v15 Aggressive Clear: If bundle is linked
+				# 1. ERPNext v15 Aggressive Clear: If bundle is linked
 				if item.get("serial_and_batch_bundle"):
 					item.batch_no = None
 					item.serial_no = None
 					item.use_serial_batch_fields = 0
 				
-				# 2. Project Clear: If it's a finished item, it MUST NOT have batch_no pre-assigned
-				# This handles cases where payload or set_missing_values might have re-set it
-				if item.get("is_finished_item") or item.get("t_warehouse"):
+				# 2. Project Clear: Produced items MUST NOT have batch_no pre-assigned
+				# A produced item has a Target Warehouse but no Source Warehouse
+				if item.get("t_warehouse") and not item.get("s_warehouse"):
 					item.batch_no = None
 					item.use_serial_batch_fields = 0
 
