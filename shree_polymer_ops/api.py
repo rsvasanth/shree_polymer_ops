@@ -288,10 +288,21 @@ class TransactionEngine:
 		for d in doc.get_all_children():
 			d.docstatus = 0
 			
-		# User Recommendation: Reset use_serial_batch_fields to allow bundle priority
+		# User Recommendation: Allow batch_no priority by enabling use_serial_batch_fields
 		if doc.doctype == "Stock Entry":
 			try:
-				doc.use_serial_batch_fields = 0
+				# Set to 1 to allow direct batch_no assignment from payload
+				doc.use_serial_batch_fields = 1
+				for item in doc.items:
+					# Map from console-specific barcode fields if batch_no is missing
+					if not item.get("batch_no"):
+						if item.get("mix_barcode"):
+							item.batch_no = item.get("mix_barcode")
+						elif item.get("spp_batch_number"):
+							item.batch_no = item.get("spp_batch_number")
+							
+					if item.get("batch_no") or item.get("serial_no"):
+						item.use_serial_batch_fields = 1
 			except Exception:
 				pass
 		
