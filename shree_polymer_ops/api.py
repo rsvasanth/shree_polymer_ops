@@ -294,8 +294,9 @@ class TransactionEngine:
 				# Set to 1 to allow direct batch_no assignment from payload
 				doc.use_serial_batch_fields = 1
 				for item in doc.items:
-					if item.get("is_finished_item"):
-						# Clear batch_no for finished items to ensure ERPNext generates/handles it
+					if item.get("is_finished_item") or item.get("t_warehouse"):
+						# Clear batch_no for finished items (or anything going into a warehouse)
+						# to ensure ERPNext generates/handles it automatically
 						item.batch_no = None
 						item.use_serial_batch_fields = 0
 					else:
@@ -362,18 +363,25 @@ class TransactionEngine:
 		# triggers a ValidationError "has already created. Please remove..."
 		if doc.doctype in ["Stock Entry", "Purchase Receipt", "Delivery Note"]:
 			for item in doc.items:
-				# If any bundle is linked, ALWAYS clear batch/serial fields
+				# 1. ERPrext v15 Aggressive Clear: If bundle is linked
 				if item.get("serial_and_batch_bundle"):
 					item.batch_no = None
 					item.serial_no = None
 					item.use_serial_batch_fields = 0
-					# Persist to database immediately
-					if item.name:
-						item.db_set({
-							'batch_no': None,
-							'serial_no': None,
-							'use_serial_batch_fields': 0
-						}, update_modified=False)
+				
+				# 2. Project Clear: If it's a finished item, it MUST NOT have batch_no pre-assigned
+				# This handles cases where payload or set_missing_values might have re-set it
+				if item.get("is_finished_item") or item.get("t_warehouse"):
+					item.batch_no = None
+					item.use_serial_batch_fields = 0
+
+				# Persist to database immediately if we are in a save/submit cycle
+				if item.name and (not item.batch_no or not item.use_serial_batch_fields):
+					item.db_set({
+						'batch_no': item.batch_no,
+						'serial_no': item.serial_no,
+						'use_serial_batch_fields': item.use_serial_batch_fields
+					}, update_modified=False)
 	
 	def _submit_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Submit an existing document."""
