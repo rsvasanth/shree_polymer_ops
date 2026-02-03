@@ -69,6 +69,7 @@ class TransactionEngine:
 		# Internal state
 		self.step_results = {}
 		self.log = None
+		self.impacted_keys = set() # Track (item_code, warehouse, batch_no)
 		
 	def execute(self) -> Dict[str, Any]:
 		"""
@@ -137,7 +138,8 @@ class TransactionEngine:
 			return {
 				"status": "success",
 				"log_name": self.log.name,
-				"results": self.step_results
+				"results": self.step_results,
+				"impacted_balances": self._fetch_impacted_balances()
 			}
 			
 		except Exception as e:
@@ -309,6 +311,14 @@ class TransactionEngine:
 		set_missing = params.pop('__set_missing_values', False)
 		run_methods = params.pop('__run_methods', [])
 		
+		# Track impacted keys before insert for consumed items
+		if params.get('doctype') == "Stock Entry" and params.get('items'):
+			for item in params.get('items'):
+				if item.get('s_warehouse'):
+					self.impacted_keys.add((item['item_code'], item['s_warehouse'], item.get('batch_no')))
+				if item.get('t_warehouse'):
+					self.impacted_keys.add((item['item_code'], item['t_warehouse'], item.get('batch_no')))
+
 		doc = frappe.get_doc(params)
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
@@ -501,8 +511,50 @@ class TransactionEngine:
 	def _cancel_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Cancel a submitted document."""
 		doc = frappe.get_doc(params.get('doctype'), params.get('name'))
+		
+		# Track impacted items for stock-affecting docs
+		if doc.doctype == "Stock Entry":
+			for item in doc.items:
+				if item.s_warehouse:
+					self.impacted_keys.add((item.item_code, item.s_warehouse, item.batch_no))
+				if item.t_warehouse:
+					self.impacted_keys.add((item.item_code, item.t_warehouse, item.batch_no))
+					
 		doc.cancel()
 		return doc.as_dict()
+
+	def _fetch_impacted_balances(self) -> List[Dict[str, Any]]:
+		"""Fetch current stock levels for all impacted item/warehouse/batch keys."""
+		balances = []
+		if not self.impacted_keys:
+			return balances
+			
+		for item_code, warehouse, batch_no in self.impacted_keys:
+			# Get latest qty from Bin or Stock Ledger
+			filters = {"item_code": item_code, "warehouse": warehouse}
+			if batch_no:
+				# Use Stock Ledger for batch-specific balance
+				qty = frappe.db.get_value("Stock Ledger Entry", 
+					{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "docstatus": 1}, 
+					"SUM(actual_qty)") or 0
+			else:
+				qty = frappe.db.get_value("Bin", filters, "actual_qty") or 0
+				
+			# Fetch some metadata for the cache
+			item_info = frappe.db.get_value("Item", item_code, ["item_name", "item_group", "stock_uom"], as_dict=True)
+			
+			balances.append({
+				"item_code": item_code,
+				"warehouse": warehouse,
+				"batch_no": batch_no,
+				"actual_qty": flt(qty),
+				"available_qty": flt(qty), # Simple assumption for immediate sync
+				"item_name": item_info.item_name if item_info else None,
+				"item_group": item_info.item_group if item_info else None,
+				"stock_uom": item_info.stock_uom if item_info else None,
+				"barcode": batch_no # Assuming batch_no is the barcode in our context
+			})
+		return balances
 	
 	def _make_mapped_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Create a mapped document (e.g., Work Order -> Job Card)."""
