@@ -14,6 +14,7 @@ import json
 import re
 import traceback as tb
 from typing import Dict, Any, List
+from frappe.utils import flt, get_link_to_form, now_datetime
 
 
 @frappe.whitelist()
@@ -311,14 +312,6 @@ class TransactionEngine:
 		set_missing = params.pop('__set_missing_values', False)
 		run_methods = params.pop('__run_methods', [])
 		
-		# Track impacted keys before insert for consumed items
-		if params.get('doctype') == "Stock Entry" and params.get('items'):
-			for item in params.get('items'):
-				if item.get('s_warehouse'):
-					self.impacted_keys.add((item['item_code'], item['s_warehouse'], item.get('batch_no')))
-				if item.get('t_warehouse'):
-					self.impacted_keys.add((item['item_code'], item['t_warehouse'], item.get('batch_no')))
-
 		doc = frappe.get_doc(params)
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
@@ -357,11 +350,27 @@ class TransactionEngine:
 		if run_methods:
 			doc.save(ignore_permissions=True)
 			
+		# Track impacted keys from the final document after insert
+		if doc.doctype == "Stock Entry":
+			for item in doc.items:
+				if item.s_warehouse:
+					self.impacted_keys.add((item.item_code, item.s_warehouse, item.batch_no))
+				if item.t_warehouse:
+					self.impacted_keys.add((item.item_code, item.t_warehouse, item.batch_no))
+
 		if submit:
 			if doc.doctype == "Stock Entry":
 				doc.reload() # Get bundles created during insert
 			self._clear_legacy_stock_fields(doc)
 			doc.submit()
+			
+			# Re-track after submit to catch any batch numbers generated during submission
+			if doc.doctype == "Stock Entry":
+				for item in doc.items:
+					if item.s_warehouse:
+						self.impacted_keys.add((item.item_code, item.s_warehouse, item.batch_no))
+					if item.t_warehouse:
+						self.impacted_keys.add((item.item_code, item.t_warehouse, item.batch_no))
 			
 		return doc.as_dict()
 
