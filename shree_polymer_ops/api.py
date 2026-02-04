@@ -554,12 +554,13 @@ class TransactionEngine:
 		for item_code, warehouse, batch_no in self.impacted_keys:
 			# Get latest qty from Bin or Stock Ledger
 			filters = {"item_code": item_code, "warehouse": warehouse}
-			if batch_no:
 				# Use Stock Ledger for batch-specific balance
 				# Ensure we only count submitted entries and avoid cancellations
-				qty = frappe.db.get_value("Stock Ledger Entry", 
-					{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "is_cancelled": 0}, 
-					"SUM(actual_qty)") or 0
+				qty = frappe.db.sql("""
+					SELECT SUM(actual_qty) 
+					FROM `tabStock Ledger Entry` 
+					WHERE item_code = %s AND warehouse = %s AND batch_no = %s AND is_cancelled = 0
+				""", (item_code, warehouse, batch_no))[0][0] or 0
 			else:
 				qty = frappe.db.get_value("Bin", filters, "actual_qty") or 0
 				
