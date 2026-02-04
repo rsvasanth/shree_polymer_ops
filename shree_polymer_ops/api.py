@@ -316,6 +316,14 @@ class TransactionEngine:
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
 		doc.docstatus = 0
+		
+		# RESILIENCE: Fix field mapping for Work Order referenceid
+		if doc.doctype == "Work Order":
+			if not doc.get("referenceid") and doc.get("reference_id"):
+				doc.referenceid = doc.reference_id
+			elif not doc.get("referenceid") and self.context.get("reference_id"):
+				doc.referenceid = self.context.get("reference_id")
+
 		for d in doc.get_all_children():
 			d.docstatus = 0
 			
