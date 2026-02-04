@@ -351,12 +351,7 @@ class TransactionEngine:
 			doc.save(ignore_permissions=True)
 			
 		# Track impacted keys from the final document after insert
-		if doc.doctype == "Stock Entry":
-			for item in doc.items:
-				if item.s_warehouse:
-					self.impacted_keys.add((item.item_code, item.s_warehouse, item.batch_no))
-				if item.t_warehouse:
-					self.impacted_keys.add((item.item_code, item.t_warehouse, item.batch_no))
+		self._track_impacted_keys(doc)
 
 		if submit:
 			if doc.doctype == "Stock Entry":
@@ -365,14 +360,37 @@ class TransactionEngine:
 			doc.submit()
 			
 			# Re-track after submit to catch any batch numbers generated during submission
-			if doc.doctype == "Stock Entry":
-				for item in doc.items:
-					if item.s_warehouse:
-						self.impacted_keys.add((item.item_code, item.s_warehouse, item.batch_no))
-					if item.t_warehouse:
-						self.impacted_keys.add((item.item_code, item.t_warehouse, item.batch_no))
+			self._track_impacted_keys(doc)
 			
 		return doc.as_dict()
+
+	def _track_impacted_keys(self, doc):
+		"""Extract item/warehouse/batch keys from any stock-affecting child table."""
+		# Tables to check for stock impact
+		child_tables = ["items", "required_items", "packed_items", "supplied_items"]
+		
+		for table_name in child_tables:
+			if not hasattr(doc, table_name):
+				continue
+				
+			for item in doc.get(table_name):
+				item_code = item.get("item_code")
+				batch_no = item.get("batch_no")
+				
+				# Gather all possible warehouse fields from both child row and parent doc
+				warehouses = set()
+				for f in [
+					"warehouse", "s_warehouse", "t_warehouse", "wip_warehouse", 
+					"fg_warehouse", "source_warehouse", "target_warehouse"
+				]:
+					# Row level takes precedence, Fallback to parent
+					val = item.get(f) or doc.get(f)
+					if val and isinstance(val, str):
+						warehouses.add(val)
+				
+				for wh in warehouses:
+					if item_code and wh:
+						self.impacted_keys.add((item_code, wh, batch_no))
 
 	def _process_stock_entry_pre_save(self, doc):
 		"""
@@ -487,6 +505,7 @@ class TransactionEngine:
 		"""Submit an existing document."""
 		doc = frappe.get_doc(params.get('doctype'), params.get('name'))
 		doc.submit()
+		self._track_impacted_keys(doc)
 		return doc.as_dict()
 	
 	def _update_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -509,6 +528,7 @@ class TransactionEngine:
 		if params.get('__submit'):
 			doc.submit()
 		
+		self._track_impacted_keys(doc)
 		return doc.as_dict()
 
 	def _set_value(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -520,16 +540,9 @@ class TransactionEngine:
 	def _cancel_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Cancel a submitted document."""
 		doc = frappe.get_doc(params.get('doctype'), params.get('name'))
-		
-		# Track impacted items for stock-affecting docs
-		if doc.doctype == "Stock Entry":
-			for item in doc.items:
-				if item.s_warehouse:
-					self.impacted_keys.add((item.item_code, item.s_warehouse, item.batch_no))
-				if item.t_warehouse:
-					self.impacted_keys.add((item.item_code, item.t_warehouse, item.batch_no))
-					
+		self._track_impacted_keys(doc)
 		doc.cancel()
+		self._track_impacted_keys(doc) # Re-track after cancellation
 		return doc.as_dict()
 
 	def _fetch_impacted_balances(self) -> List[Dict[str, Any]]:
@@ -543,8 +556,9 @@ class TransactionEngine:
 			filters = {"item_code": item_code, "warehouse": warehouse}
 			if batch_no:
 				# Use Stock Ledger for batch-specific balance
+				# Ensure we only count submitted entries and avoid cancellations
 				qty = frappe.db.get_value("Stock Ledger Entry", 
-					{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "docstatus": 1}, 
+					{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "is_cancelled": 0}, 
 					"SUM(actual_qty)") or 0
 			else:
 				qty = frappe.db.get_value("Bin", filters, "actual_qty") or 0
