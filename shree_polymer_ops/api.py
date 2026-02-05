@@ -659,12 +659,25 @@ class TransactionEngine:
 		for item_code, warehouse, batch_no in self.impacted_keys:
 			# Get latest qty from Bin or Stock Ledger
 			if batch_no:
-				# Use Stock Ledger for batch-specific balance
-				# Ensure we only count submitted entries and avoid cancellations
-				qty = frappe.db.get_value("Stock Ledger Entry", 
-					{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "is_cancelled": 0},
-					"SUM(actual_qty)"
-				) or 0
+				# v15 Compatibility: Use a query that handles both direct batch_no and bundle-based batches
+				# We sum from Serial and Batch Entry for the specific batch, filtered by its parent SLEs
+				qty = frappe.db.sql("""
+					SELECT SUM(sbe.qty)
+					FROM `tabStock Ledger Entry` sle
+					LEFT JOIN `tabSerial and Batch Bundle` sbb ON sle.serial_and_batch_bundle = sbb.name
+					INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sbb.name
+					WHERE sle.item_code = %s 
+					  AND sle.warehouse = %s 
+					  AND sbe.batch_no = %s 
+					  AND sle.is_cancelled = 0
+				""", (item_code, warehouse, batch_no))[0][0] or 0
+				
+				# Fallback for legacy records or records with direct batch_no (though v15 usually bundles)
+				if not qty:
+					qty = frappe.db.get_value("Stock Ledger Entry", 
+						{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "is_cancelled": 0},
+						"SUM(actual_qty)"
+					) or 0
 			else:
 				# Use Bin for general warehouse balance (or sum of all batches)
 				qty = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "actual_qty") or 0
