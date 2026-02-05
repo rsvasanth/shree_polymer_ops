@@ -323,6 +323,8 @@ class TransactionEngine:
 				doc.get("referenceid") or 
 				doc.get("reference_id") or 
 				self.context.get("reference_id") or 
+				self.context.get("metadata", {}).get("reference_id") or
+				self.context.get("metadata", {}).get("referenceid") or
 				self.context.get("payload", {}).get("reference_id") or
 				self.context.get("payload", {}).get("work_order_data", {}).get("referenceid")
 			)
@@ -390,6 +392,10 @@ class TransactionEngine:
 
 	def _track_impacted_keys(self, doc):
 		"""Extract item/warehouse/batch keys from any stock-affecting child table."""
+		# Reload to capture generated fields (like batch_no or bundles) after submit/save
+		if doc.name:
+			doc.reload()
+			
 		# Tables to check for stock impact
 		child_tables = ["items", "required_items", "packed_items", "supplied_items"]
 		
@@ -399,7 +405,23 @@ class TransactionEngine:
 				
 			for item in doc.get(table_name):
 				item_code = item.get("item_code")
-				batch_no = item.get("batch_no")
+				
+				# v15 Compatibility: Extract ALL batches from bundle if it exists
+				batches = set()
+				if item.get("batch_no"):
+					batches.add(item.batch_no)
+				
+				if item.get("serial_and_batch_bundle"):
+					bundle_batches = frappe.get_all("Serial and Batch Entry", 
+						filters={"parent": item.serial_and_batch_bundle}, 
+						pluck="batch_no"
+					)
+					for b in bundle_batches:
+						if b: batches.add(b)
+				
+				# If still no batch, add None to represent the "No Batch"/Sum balance
+				if not batches:
+					batches.add(None)
 				
 				# Gather all possible warehouse fields from both child row and parent doc
 				warehouses = set()
@@ -413,8 +435,9 @@ class TransactionEngine:
 						warehouses.add(val)
 				
 				for wh in warehouses:
-					if item_code and wh:
-						self.impacted_keys.add((item_code, wh, batch_no))
+					for batch in batches:
+						if item_code and wh:
+							self.impacted_keys.add((item_code, wh, batch))
 
 	def _process_stock_entry_pre_save(self, doc):
 		"""
@@ -577,30 +600,41 @@ class TransactionEngine:
 			
 		for item_code, warehouse, batch_no in self.impacted_keys:
 			# Get latest qty from Bin or Stock Ledger
-			filters = {"item_code": item_code, "warehouse": warehouse}
+			if batch_no:
 				# Use Stock Ledger for batch-specific balance
 				# Ensure we only count submitted entries and avoid cancellations
-				qty = frappe.db.sql("""
-					SELECT SUM(actual_qty) 
-					FROM `tabStock Ledger Entry` 
-					WHERE item_code = %s AND warehouse = %s AND batch_no = %s AND is_cancelled = 0
-				""", (item_code, warehouse, batch_no))[0][0] or 0
+				qty = frappe.db.get_value("Stock Ledger Entry", 
+					{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "is_cancelled": 0},
+					"SUM(actual_qty)"
+				) or 0
 			else:
-				qty = frappe.db.get_value("Bin", filters, "actual_qty") or 0
+				# Use Bin for general warehouse balance (or sum of all batches)
+				qty = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "actual_qty") or 0
 				
 			# Fetch some metadata for the cache
-			item_info = frappe.db.get_value("Item", item_code, ["item_name", "item_group", "stock_uom"], as_dict=True)
+			item_info = frappe.db.get_value("Item", item_code, ["item_name", "item_group", "stock_uom", "barcode", "spp_batch_no"], as_dict=True)
+			
+			# Resilience: If barcode is missing on Item, try fetching latest Mix Barcode from batch if provided
+			barcode = item_info.barcode if item_info else None
+			spp_batch_no = item_info.spp_batch_no if item_info else None
+			
+			if batch_no and (not barcode or not spp_batch_no):
+				batch_info = frappe.db.get_value("Batch", batch_no, ["barcode", "spp_batch_no"], as_dict=True)
+				if batch_info:
+					barcode = barcode or batch_info.barcode
+					spp_batch_no = spp_batch_no or batch_info.spp_batch_no
 			
 			balances.append({
 				"item_code": item_code,
 				"warehouse": warehouse,
 				"batch_no": batch_no,
+				"spp_batch_no": spp_batch_no,
+				"barcode": barcode,
 				"actual_qty": flt(qty),
 				"available_qty": flt(qty), # Simple assumption for immediate sync
 				"item_name": item_info.item_name if item_info else None,
 				"item_group": item_info.item_group if item_info else None,
-				"stock_uom": item_info.stock_uom if item_info else None,
-				"barcode": batch_no # Assuming batch_no is the barcode in our context
+				"stock_uom": item_info.stock_uom if item_info else None
 			})
 		return balances
 	
