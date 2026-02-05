@@ -1055,15 +1055,19 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 	records = frappe.db.sql(query, (item_code, warehouse), as_dict=True)
 	
 	# Bulk fetch barcodes/spp_batch_numbers from Stock Entry Detail for those batches
+	# We also need to handle items where batch_no is NULL but they have a barcode in SED
 	batch_nos = [r.batch_no for r in records if r.batch_no]
-	sed_info_map = {}
+	item_codes = [r.item_code for r in records if not r.batch_no]
+	
+	sed_info_map = {} # Keyed by (item_code, batch_no) or (item_code, None)
+	
+	# Fetch for batched items
 	if batch_nos:
-		# Process in chunks to avoid SQL length limits
 		for i in range(0, len(batch_nos), 1000):
 			chunk = batch_nos[i:i+1000]
 			sed_info = frappe.db.sql(f"""
 				SELECT 
-					batch_no, mix_barcode, spp_batch_number, creation
+					item_code, batch_no, mix_barcode, spp_batch_number, creation
 				FROM 
 					`tabStock Entry Detail`
 				WHERE 
@@ -1076,12 +1080,51 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 			""", tuple(chunk), as_dict=True)
 			
 			for row in sed_info:
-				# Convert datetime to string before storing
 				if isinstance(row.creation, (datetime.date, datetime.datetime)):
 					row.creation = str(row.creation)
-				# Only store the latest entry for each batch_no
-				if row.batch_no not in sed_info_map or row.creation > sed_info_map[row.batch_no].creation:
-					sed_info_map[row.batch_no] = row
+				key = (row.item_code, row.batch_no)
+				if key not in sed_info_map or row.creation > sed_info_map[key].creation:
+					sed_info_map[key] = row
+
+	# Fetch for non-batched items (limited to 1:1 barcode mapping for now)
+	if item_codes:
+		for i in range(0, len(item_codes), 1000):
+			chunk = item_codes[i:i+1000]
+			sed_info = frappe.db.sql(f"""
+				SELECT 
+					item_code, batch_no, mix_barcode, spp_batch_number, creation
+				FROM 
+					`tabStock Ledger Entry`
+				WHERE 
+					item_code IN ({", ".join(["%s"] * len(chunk))})
+					AND batch_no IS NULL
+					AND warehouse = %s
+					AND is_cancelled = 0
+				ORDER BY creation DESC LIMIT 100
+			""", (*chunk, warehouse), as_dict=True)
+			
+			# Note: This is an approximation for unbatched items.
+			# We'll try to find the latest barcode used in a Stock Entry for this item/warehouse
+			unbatched_seds = frappe.db.sql(f"""
+				SELECT 
+					item_code, NULL as batch_no, mix_barcode, spp_batch_number, creation
+				FROM 
+					`tabStock Entry Detail`
+				WHERE 
+					item_code IN ({", ".join(["%s"] * len(chunk))})
+					AND (batch_no IS NULL OR batch_no = '')
+					AND (t_warehouse = %s OR s_warehouse = %s)
+					AND docstatus = 1
+					AND (mix_barcode IS NOT NULL AND mix_barcode != '')
+				ORDER BY creation DESC
+			""", (*chunk, warehouse, warehouse), as_dict=True)
+			
+			for row in unbatched_seds:
+				if isinstance(row.creation, (datetime.date, datetime.datetime)):
+					row.creation = str(row.creation)
+				key = (row.item_code, None)
+				if key not in sed_info_map or row.creation > sed_info_map[key].creation:
+					sed_info_map[key] = row
 	
 	for record in records:
 		# Convert date/datetime to string for JSON serialization
@@ -1092,8 +1135,8 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 		# Calculate available qty
 		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
 		
-		# Merge SED info
-		sed_data = sed_info_map.get(record.get('batch_no'))
+		# Merge SED info using (item_code, batch_no)
+		sed_data = sed_info_map.get((record.get('item_code'), record.get('batch_no')))
 		if sed_data:
 			record['sed_barcode'] = sed_data.get('mix_barcode')
 			record['sed_spp_batch_no'] = sed_data.get('spp_batch_number')
