@@ -49,9 +49,15 @@ def process_transaction(payload=None):
 		# Clear messages to prevent Frappe framework from overriding status code
 		frappe.clear_messages()
 		
+		# Capture partial results if available on the exception
+		partial_results = getattr(e, 'partial_results', {})
+		log_name = getattr(e, 'log_name', None)
+		
 		return {
 			"status": "failed",
-			"message": str(e)
+			"message": str(e),
+			"results": partial_results,
+			"log_name": log_name
 		}
 
 
@@ -157,10 +163,22 @@ class TransactionEngine:
 			}
 			
 		except Exception as e:
-			frappe.db.rollback(save_point='mes_transaction')
+			# DEFENSIVE: Only rollback to savepoint if it hasn't been cleared by implicit commits
+			try:
+				# In MariaDB/MySQL, rollback to non-existent savepoint throws 1305. 
+				# We wrap it to ensure the original error 'e' is what gets handled.
+				frappe.db.rollback(save_point='mes_transaction')
+			except Exception as rollback_err:
+				if "1305" not in str(rollback_err):
+					# Only log if it's NOT the expected 'SAVEPOINT does not exist' error
+					frappe.log_error(f"Rollback failed: {str(rollback_err)}")
 			
 			if self.log:
 				self._update_log_failed(str(e))
+			
+			# Attach results and metadata to the exception for process_transaction to catch
+			e.partial_results = self.step_results
+			e.log_name = self.log.name if self.log else None
 			
 			frappe.throw(str(e))
 	
