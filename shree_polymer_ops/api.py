@@ -319,10 +319,26 @@ class TransactionEngine:
 		
 		# RESILIENCE: Fix field mapping for Work Order referenceid
 		if doc.doctype == "Work Order":
-			if not doc.get("referenceid") and doc.get("reference_id"):
-				doc.referenceid = doc.reference_id
-			elif not doc.get("referenceid") and self.context.get("reference_id"):
-				doc.referenceid = self.context.get("reference_id")
+			ref_id = (
+				doc.get("referenceid") or 
+				doc.get("reference_id") or 
+				self.context.get("reference_id") or 
+				self.context.get("payload", {}).get("reference_id") or
+				self.context.get("payload", {}).get("work_order_data", {}).get("referenceid")
+			)
+			if ref_id:
+				doc.referenceid = ref_id
+				
+			# Diagnostic Log to trace why mapping might fail
+			frappe.log_error(
+				title="Work Order Mapping Diagnostic",
+				message=frappe.as_json({
+					"provided_params": params,
+					"context_ref": self.context.get("reference_id"),
+					"resolved_ref": ref_id,
+					"doc_ref": doc.referenceid
+				})
+			)
 
 		for d in doc.get_all_children():
 			d.docstatus = 0
