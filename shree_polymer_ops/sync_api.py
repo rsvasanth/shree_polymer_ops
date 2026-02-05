@@ -1090,21 +1090,7 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 	if item_codes:
 		for i in range(0, len(item_codes), 1000):
 			chunk = item_codes[i:i+1000]
-			sed_info = frappe.db.sql(f"""
-				SELECT 
-					item_code, batch_no, mix_barcode, spp_batch_number, creation
-				FROM 
-					`tabStock Ledger Entry`
-				WHERE 
-					item_code IN ({", ".join(["%s"] * len(chunk))})
-					AND batch_no IS NULL
-					AND warehouse = %s
-					AND is_cancelled = 0
-				ORDER BY creation DESC LIMIT 100
-			""", (*chunk, warehouse), as_dict=True)
-			
-			# Note: This is an approximation for unbatched items.
-			# We'll try to find the latest barcode used in a Stock Entry for this item/warehouse
+			# Find the latest barcode used in a Stock Entry for this item/warehouse
 			unbatched_seds = frappe.db.sql(f"""
 				SELECT 
 					item_code, NULL as batch_no, mix_barcode, spp_batch_number, creation
