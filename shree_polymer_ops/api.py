@@ -49,15 +49,17 @@ def process_transaction(payload=None):
 		# Clear messages to prevent Frappe framework from overriding status code
 		frappe.clear_messages()
 		
-		# Capture partial results if available on the exception
+		# Capture partial results and warnings if available on the exception
 		partial_results = getattr(e, 'partial_results', {})
 		log_name = getattr(e, 'log_name', None)
+		warnings = getattr(e, 'warnings', [])
 		
 		return {
 			"status": "failed",
 			"message": str(e),
 			"results": partial_results,
-			"log_name": log_name
+			"log_name": log_name,
+			"warnings": warnings
 		}
 
 
@@ -155,22 +157,30 @@ class TransactionEngine:
 			frappe.db.commit()
 			self._update_log_success()
 			
+			# Post-commit sync: Should NOT fail the entire transaction status if commit worked
+			balances = []
+			sync_error = None
+			try:
+				balances = self._fetch_impacted_balances()
+			except Exception as sync_err:
+				sync_error = str(sync_err)
+				frappe.log_error(title="MES Post-Commit Sync Failure", message=frappe.get_traceback())
+
 			return {
 				"status": "success",
 				"log_name": self.log.name,
 				"results": self.step_results,
-				"impacted_balances": self._fetch_impacted_balances()
+				"impacted_balances": balances,
+				"sync_error": sync_error,
+				"warnings": self._get_frappe_messages()
 			}
 			
 		except Exception as e:
-			# DEFENSIVE: Only rollback to savepoint if it hasn't been cleared by implicit commits
+			# ... rollback logic ...
 			try:
-				# In MariaDB/MySQL, rollback to non-existent savepoint throws 1305. 
-				# We wrap it to ensure the original error 'e' is what gets handled.
 				frappe.db.rollback(save_point='mes_transaction')
 			except Exception as rollback_err:
 				if "1305" not in str(rollback_err):
-					# Only log if it's NOT the expected 'SAVEPOINT does not exist' error
 					frappe.log_error(f"Rollback failed: {str(rollback_err)}")
 			
 			if self.log:
@@ -179,8 +189,25 @@ class TransactionEngine:
 			# Attach results and metadata to the exception for process_transaction to catch
 			e.partial_results = self.step_results
 			e.log_name = self.log.name if self.log else None
+			e.warnings = self._get_frappe_messages()
 			
 			frappe.throw(str(e))
+
+	def _get_frappe_messages(self):
+		"""Retrieve and clear the Frappe message log."""
+		messages = []
+		try:
+			from frappe.utils import strip_html
+			message_log = frappe.get_message_log()
+			for msg in message_log:
+				if isinstance(msg, dict):
+					messages.append(strip_html(msg.get("message", str(msg))))
+				else:
+					messages.append(strip_html(str(msg)))
+			frappe.clear_messages()
+		except:
+			pass
+		return messages
 	
 	def _check_existing_transaction(self):
 		"""
