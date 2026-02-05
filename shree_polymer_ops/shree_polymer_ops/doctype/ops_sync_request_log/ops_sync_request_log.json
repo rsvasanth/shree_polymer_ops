@@ -28,7 +28,9 @@
         "column_break_details",
         "warehouses_requested",
         "error_section",
-        "error_message"
+        "error_message",
+        "synced_items_section",
+        "synced_items"
     ],
     "fields": [
         {
@@ -159,6 +161,18 @@
             "fieldname": "error_message",
             "fieldtype": "Text",
             "label": "Error Message"
+        },
+        {
+            "fieldname": "synced_items_section",
+            "fieldtype": "Section Break",
+            "collapsible": 1,
+            "label": "Synced Items"
+        },
+        {
+            "fieldname": "synced_items",
+            "fieldtype": "Code",
+            "label": "Synced Items (JSON)",
+            "options": "JSON"
         }
     ],
     "index_web_pages_for_search": 1,

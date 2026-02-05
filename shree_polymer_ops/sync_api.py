@@ -781,7 +781,8 @@ def get_stock_deltas(since_timestamp, warehouse_filters=None):
 			response_time_ms=response_time_ms,
 			data_size_kb=round(data_size_kb, 2),
 			sync_mode="delta",
-			since_timestamp=since_timestamp
+			since_timestamp=since_timestamp,
+			synced_items=frappe.as_json(all_balances) if all_balances else None
 		)
 		
 		return {

@@ -22,7 +22,8 @@ def log_sync_request(
     warehouses_requested: str = None,
     error_message: str = None,
     console_id: str = None,
-    client_ip: str = None
+    client_ip: str = None,
+    synced_items: str = None
 ):
     """
     Helper function to create a sync request log entry.
@@ -54,7 +55,8 @@ def log_sync_request(
             "sync_mode": sync_mode,
             "since_timestamp": since_timestamp,
             "warehouses_requested": warehouses_requested,
-            "error_message": error_message
+            "error_message": error_message,
+            "synced_items": synced_items
         })
         doc.insert(ignore_permissions=True)
         frappe.db.commit()
