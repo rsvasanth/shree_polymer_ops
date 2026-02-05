@@ -34,11 +34,16 @@ def log_sync_request(
             console_id = frappe.request.headers.get("X-Console-ID", "Unknown")
         if not client_ip:
             client_ip = frappe.request.remote_addr or frappe.local.request_ip
+            
+        console_name = None
+        if console_id and console_id != "Unknown":
+            console_name = frappe.db.get_value("Console Registry", console_id, "console_name")
         
         doc = frappe.get_doc({
             "doctype": "Ops Sync Request Log",
             "request_type": request_type,
             "console_id": console_id,
+            "console_name": console_name,
             "status": status,
             "request_timestamp": frappe.utils.now(),
             "client_ip": client_ip,
