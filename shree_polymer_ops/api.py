@@ -642,18 +642,48 @@ class TransactionEngine:
 				# Use Bin for general warehouse balance (or sum of all batches)
 				qty = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "actual_qty") or 0
 				
-			# Fetch some metadata for the cache
-			item_info = frappe.db.get_value("Item", item_code, ["item_name", "item_group", "stock_uom", "barcode", "spp_batch_no"], as_dict=True)
+			# Fetch metadata with field existence checks
+			item_meta = frappe.get_meta("Item")
+			item_fields = ["item_name", "item_group", "stock_uom"]
+			# Possible barcode fields on Item
+			item_barcode_field = next((f for f in ["barcode", "mixed_barcode", "mix_barcode", "custom_barcode"] if item_meta.has_field(f)), None)
+			if item_barcode_field: item_fields.append(item_barcode_field)
+			# Possible spp fields on Item
+			item_spp_field = next((f for f in ["spp_batch_no", "spp_batch_number", "custom_spp_batch_no", "custom_sppref"] if item_meta.has_field(f)), None)
+			if item_spp_field: item_fields.append(item_spp_field)
 			
-			# Resilience: If barcode is missing on Item, try fetching latest Mix Barcode from batch if provided
-			barcode = item_info.barcode if item_info else None
-			spp_batch_no = item_info.spp_batch_no if item_info else None
+			item_info = frappe.db.get_value("Item", item_code, item_fields, as_dict=True)
 			
-			if batch_no and (not barcode or not spp_batch_no):
-				batch_info = frappe.db.get_value("Batch", batch_no, ["barcode", "spp_batch_no"], as_dict=True)
-				if batch_info:
-					barcode = barcode or batch_info.barcode
-					spp_batch_no = spp_batch_no or batch_info.spp_batch_no
+			barcode = item_info.get(item_barcode_field) if item_info and item_barcode_field else None
+			spp_batch_no = item_info.get(item_spp_field) if item_info and item_spp_field else None
+			
+			if batch_no:
+				# Try fetching from Batch master
+				batch_meta = frappe.get_meta("Batch")
+				batch_fields = []
+				batch_barcode_field = next((f for f in ["barcode", "barcode_text", "mixed_barcode", "mix_barcode"] if batch_meta.has_field(f)), None)
+				if batch_barcode_field: batch_fields.append(batch_barcode_field)
+				batch_spp_field = next((f for f in ["spp_batch_no", "spp_batch_number", "custom_spp_batch_no"] if batch_meta.has_field(f)), None)
+				if batch_spp_field: batch_fields.append(batch_spp_field)
+				
+				if batch_fields:
+					batch_info = frappe.db.get_value("Batch", batch_no, batch_fields, as_dict=True)
+					if batch_info:
+						if not barcode and batch_barcode_field: barcode = batch_info.get(batch_barcode_field)
+						if not spp_batch_no and batch_spp_field: spp_batch_no = batch_info.get(batch_spp_field)
+				
+				# Final Fallback: Stock Entry Detail (like sync_api.py logic)
+				if not barcode or not spp_batch_no:
+					sed_info = frappe.db.sql("""
+						SELECT mix_barcode, spp_batch_number
+						FROM `tabStock Entry Detail`
+						WHERE batch_no = %s AND docstatus = 1
+						ORDER BY creation DESC LIMIT 1
+					""", (batch_no,), as_dict=True)
+					
+					if sed_info:
+						if not barcode: barcode = sed_info[0].get('mix_barcode')
+						if not spp_batch_no: spp_batch_no = sed_info[0].get('spp_batch_number')
 			
 			balances.append({
 				"item_code": item_code,
@@ -662,7 +692,7 @@ class TransactionEngine:
 				"spp_batch_no": spp_batch_no,
 				"barcode": barcode,
 				"actual_qty": flt(qty),
-				"available_qty": flt(qty), # Simple assumption for immediate sync
+				"available_qty": flt(qty),
 				"item_name": item_info.item_name if item_info else None,
 				"item_group": item_info.item_group if item_info else None,
 				"stock_uom": item_info.stock_uom if item_info else None
