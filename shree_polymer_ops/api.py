@@ -38,8 +38,21 @@ def process_transaction(payload=None):
 	if isinstance(payload, str):
 		payload = json.loads(payload)
 	
-	engine = TransactionEngine(payload)
-	return engine.execute()
+	try:
+		engine = TransactionEngine(payload)
+		return engine.execute()
+	except Exception as e:
+		# Log error but return structured failed status to avoid non-200 responses 
+		# for business logic failures (which prevents console from parsing result)
+		frappe.log_error(title="MES Transaction Engine Failure", message=frappe.get_traceback())
+		
+		# Clear messages to prevent Frappe framework from overriding status code
+		frappe.clear_messages()
+		
+		return {
+			"status": "failed",
+			"message": str(e)
+		}
 
 
 class TransactionEngine:
