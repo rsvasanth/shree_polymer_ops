@@ -53,12 +53,15 @@ def process_transaction(payload=None):
 		partial_results = getattr(e, 'partial_results', {})
 		log_name = getattr(e, 'log_name', None)
 		warnings = getattr(e, 'warnings', [])
+		reference_id = getattr(e, 'reference_id', None)
 		
+		# Ensure status is 'failed' if we caught an exception
 		return {
 			"status": "failed",
 			"message": str(e),
 			"results": partial_results,
 			"log_name": log_name,
+			"reference_id": reference_id,
 			"warnings": warnings
 		}
 
@@ -83,15 +86,17 @@ class TransactionEngine:
 		self.sequence = payload.get('sequence', [])
 		self.metadata = payload.get('metadata', {})
 		
-		# Metadata extraction
+		# Metadata extraction - Prioritize top-level reference_id (sent by new Console)
+		self.reference_id = payload.get('reference_id') or self.metadata.get('reference_id')
 		self.process_name = self.metadata.get('process_name', 'Unknown Process')
 		self.reference_doctype = self.metadata.get('reference_doctype')
-		self.reference_name = self.metadata.get('reference_name')
+		self.reference_name = self.reference_id or self.metadata.get('reference_name')
 		
 		# Internal state
 		self.step_results = {}
 		self.log = None
 		self.impacted_keys = set() # Track (item_code, warehouse, batch_no)
+		self.impacted_bundles = set() # Track Serial and Batch Bundle names
 		
 	def execute(self) -> Dict[str, Any]:
 		"""
@@ -169,8 +174,10 @@ class TransactionEngine:
 			return {
 				"status": "success",
 				"log_name": self.log.name,
+				"reference_id": self.reference_id,
 				"results": self.step_results,
 				"impacted_balances": balances,
+				"impacted_bundles": self._fetch_impacted_bundles(),
 				"sync_error": sync_error,
 				"warnings": self._get_frappe_messages()
 			}
@@ -189,6 +196,7 @@ class TransactionEngine:
 			# Attach results and metadata to the exception for process_transaction to catch
 			e.partial_results = self.step_results
 			e.log_name = self.log.name if self.log else None
+			e.reference_id = getattr(self, 'reference_id', None)
 			e.warnings = self._get_frappe_messages()
 			
 			frappe.throw(str(e))
@@ -470,6 +478,7 @@ class TransactionEngine:
 					batches.add(item.batch_no)
 				
 				if item.get("serial_and_batch_bundle"):
+					self.impacted_bundles.add(item.serial_and_batch_bundle)
 					bundle_batches = frappe.get_all("Serial and Batch Entry", 
 						filters={"parent": item.serial_and_batch_bundle}, 
 						pluck="batch_no"
@@ -660,9 +669,9 @@ class TransactionEngine:
 			# Get latest qty from Bin or Stock Ledger
 			if batch_no:
 				# v15 Compatibility: Use a query that handles both direct batch_no and bundle-based batches
-				# We sum from Serial and Batch Entry for the specific batch, filtered by its parent SLEs
+				# We sum from Serial and Batch Entry (SBE) but must respect the sign of the parent Stock Ledger Entry (SLE)
 				qty = frappe.db.sql("""
-					SELECT SUM(sbe.qty)
+					SELECT SUM(sbe.qty * IF(sle.actual_qty < 0, -1, 1))
 					FROM `tabStock Ledger Entry` sle
 					LEFT JOIN `tabSerial and Batch Bundle` sbb ON sle.serial_and_batch_bundle = sbb.name
 					INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sbb.name
@@ -672,7 +681,7 @@ class TransactionEngine:
 					  AND sle.is_cancelled = 0
 				""", (item_code, warehouse, batch_no))[0][0] or 0
 				
-				# Fallback for legacy records or records with direct batch_no (though v15 usually bundles)
+				# Fallback for legacy records or records with direct batch_no (primarily for non-v15 or special transitions)
 				if not qty:
 					qty = frappe.db.get_value("Stock Ledger Entry", 
 						{"item_code": item_code, "warehouse": warehouse, "batch_no": batch_no, "is_cancelled": 0},
@@ -712,14 +721,18 @@ class TransactionEngine:
 						if not barcode and batch_barcode_field: barcode = batch_info.get(batch_barcode_field)
 						if not spp_batch_no and batch_spp_field: spp_batch_no = batch_info.get(batch_spp_field)
 				
-				# Final Fallback: Stock Entry Detail (like sync_api.py logic)
+				# Final Fallback: Stock Entry Detail lookup
+				# v15 Compatibility: Join with Bundles to find the record even if batch_no is NULL on the row
 				if not barcode or not spp_batch_no:
 					sed_info = frappe.db.sql("""
-						SELECT mix_barcode, spp_batch_number
-						FROM `tabStock Entry Detail`
-						WHERE batch_no = %s AND docstatus = 1
-						ORDER BY creation DESC LIMIT 1
-					""", (batch_no,), as_dict=True)
+						SELECT sed.mix_barcode, sed.spp_batch_number
+						FROM `tabStock Entry Detail` sed
+						LEFT JOIN `tabSerial and Batch Bundle` sbb ON sed.serial_and_batch_bundle = sbb.name
+						LEFT JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sbb.name
+						WHERE (sed.batch_no = %s OR sbe.batch_no = %s)
+						  AND sed.docstatus = 1
+						ORDER BY sed.creation DESC LIMIT 1
+					""", (batch_no, batch_no), as_dict=True)
 					
 					if sed_info:
 						if not barcode: barcode = sed_info[0].get('mix_barcode')
@@ -738,6 +751,19 @@ class TransactionEngine:
 				"stock_uom": item_info.stock_uom if item_info else None
 			})
 		return balances
+	
+	def _fetch_impacted_bundles(self) -> List[Dict[str, Any]]:
+		"""Return full Serial and Batch Bundle data with child entries."""
+		bundles = []
+		for bundle_name in self.impacted_bundles:
+			try:
+				doc = frappe.get_doc("Serial and Batch Bundle", bundle_name)
+				bundle_data = doc.as_dict()
+				bundle_data["entries"] = [e.as_dict() for e in doc.entries]
+				bundles.append(bundle_data)
+			except Exception:
+				continue
+		return bundles
 	
 	def _make_mapped_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Create a mapped document (e.g., Work Order -> Job Card)."""
