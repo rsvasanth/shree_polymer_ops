@@ -486,6 +486,23 @@ class TransactionEngine:
 					for b in bundle_batches:
 						if b: batches.add(b)
 				
+				# EXTRA TRACKING: Search for any bundles created for THIS document (voucher_no)
+				# This catches bundles created during submit/before doc was reloaded
+				if doc.name:
+					untracked_bundles = frappe.get_all("Serial and Batch Bundle",
+						filters={"voucher_no": doc.name, "item_code": item_code},
+						pluck="name"
+					)
+					for b_name in untracked_bundles:
+						if b_name not in self.impacted_bundles:
+							self.impacted_bundles.add(b_name)
+							b_batches = frappe.get_all("Serial and Batch Entry", 
+								filters={"parent": b_name}, 
+								pluck="batch_no"
+							)
+							for b in b_batches:
+								if b: batches.add(b)
+				
 				# If still no batch, add None to represent the "No Batch"/Sum balance
 				if not batches:
 					batches.add(None)
@@ -693,7 +710,7 @@ class TransactionEngine:
 				
 			# Fetch metadata with field existence checks
 			item_meta = frappe.get_meta("Item")
-			item_fields = ["item_name", "item_group", "stock_uom"]
+			item_fields = ["item_name", "item_group", "stock_uom", "has_batch_no"]
 			# Possible barcode fields on Item
 			item_barcode_field = next((f for f in ["barcode", "mixed_barcode", "mix_barcode", "custom_barcode"] if item_meta.has_field(f)), None)
 			if item_barcode_field: item_fields.append(item_barcode_field)
@@ -738,6 +755,9 @@ class TransactionEngine:
 						if not barcode: barcode = sed_info[0].get('mix_barcode')
 						if not spp_batch_no: spp_batch_no = sed_info[0].get('spp_batch_number')
 			
+			# Fetch current projected_qty and valuation_rate from Bin
+			bin_data = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, ["projected_qty", "valuation_rate"], as_dict=True) or {}
+
 			balances.append({
 				"item_code": item_code,
 				"warehouse": warehouse,
@@ -748,7 +768,10 @@ class TransactionEngine:
 				"available_qty": flt(qty),
 				"item_name": item_info.item_name if item_info else None,
 				"item_group": item_info.item_group if item_info else None,
-				"stock_uom": item_info.stock_uom if item_info else None
+				"stock_uom": item_info.stock_uom if item_info else None,
+				"has_batch_no": item_info.has_batch_no if item_info else 0,
+				"valuation_rate": flt(bin_data.get("valuation_rate", 0)),
+				"projected_qty": flt(bin_data.get("projected_qty", 0))
 			})
 		return balances
 	
