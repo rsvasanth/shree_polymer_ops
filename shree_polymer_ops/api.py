@@ -688,7 +688,7 @@ class TransactionEngine:
 				# v15 Compatibility: Use a query that handles both direct batch_no and bundle-based batches
 				# We sum from Serial and Batch Entry (SBE) but must respect the sign of the parent Stock Ledger Entry (SLE)
 				qty = frappe.db.sql("""
-					SELECT SUM(sbe.qty * IF(sle.actual_qty < 0, -1, 1))
+					SELECT SUM(sbe.qty)
 					FROM `tabStock Ledger Entry` sle
 					LEFT JOIN `tabSerial and Batch Bundle` sbb ON sle.serial_and_batch_bundle = sbb.name
 					INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sbb.name
