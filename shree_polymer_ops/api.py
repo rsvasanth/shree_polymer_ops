@@ -103,6 +103,7 @@ class TransactionEngine:
 		Execute the transaction sequence with atomic commit/rollback.
 		
 		Steps:
+		0. Apply run_as user delegation (for offline retry attribution).
 		1. Check for existing successful transactions (Idempotency).
 		2. Create an 'In Progress' log.
 		3. Run business logic steps with savepoints.
@@ -111,6 +112,11 @@ class TransactionEngine:
 		Returns:
 			dict: Execution summary with status and step results.
 		"""
+		# 0. User delegation: if a trusted device sent run_as, switch context
+		#    so documents are attributed to the actual operator, not the service account.
+		self._original_user = frappe.session.user
+		self._apply_run_as()
+
 		try:
 			# 1. Idempotency Check
 			existing_log = self._check_existing_transaction()
@@ -179,7 +185,8 @@ class TransactionEngine:
 				"impacted_balances": balances,
 				"impacted_bundles": self._fetch_impacted_bundles(),
 				"sync_error": sync_error,
-				"warnings": self._get_frappe_messages()
+				"warnings": self._get_frappe_messages(),
+				"executed_as": frappe.session.user,
 			}
 			
 		except Exception as e:
@@ -201,6 +208,10 @@ class TransactionEngine:
 			
 			frappe.throw(str(e))
 
+		finally:
+			# Always restore the original session user
+			self._restore_user()
+
 	def _get_frappe_messages(self):
 		"""Retrieve and clear the Frappe message log."""
 		messages = []
@@ -217,6 +228,58 @@ class TransactionEngine:
 			pass
 		return messages
 	
+	def _apply_run_as(self):
+		"""
+		Apply user delegation for document attribution.
+
+		When a console device submits via its API key (e.g., during offline retry),
+		the session user is the service account. But the payload carries ``run_as``
+		with the actual operator's email.  If that user exists on this site, we
+		temporarily switch ``frappe.session.user`` so all documents created in this
+		transaction are owned by the operator — not the service account.
+
+		This is ONLY applied when:
+		- The current session is NOT the run_as user (i.e., device API key was used)
+		- The run_as user exists as an active User on this site
+		- The request is authenticated (never from guest)
+		"""
+		run_as = self.context.get("run_as")
+
+		if not run_as:
+			return
+
+		if run_as == frappe.session.user:
+			# OAuth token was used — identity is already correct
+			return
+
+		if frappe.session.user == "Guest":
+			# Never delegate from an unauthenticated session
+			return
+
+		# Validate the target user exists and is active
+		if not frappe.db.exists("User", run_as):
+			frappe.log_error(
+				title="TransactionEngine run_as: user not found",
+				message=f"run_as={run_as}, session_user={frappe.session.user}"
+			)
+			return
+
+		user_enabled = frappe.db.get_value("User", run_as, "enabled")
+		if not user_enabled:
+			frappe.log_error(
+				title="TransactionEngine run_as: user disabled",
+				message=f"run_as={run_as}"
+			)
+			return
+
+		# Switch context
+		frappe.set_user(run_as)
+
+	def _restore_user(self):
+		"""Restore the original session user after transaction execution."""
+		if hasattr(self, '_original_user') and self._original_user != frappe.session.user:
+			frappe.set_user(self._original_user)
+
 	def _check_existing_transaction(self):
 		"""
 		Check for existing transaction with same reference name and status.

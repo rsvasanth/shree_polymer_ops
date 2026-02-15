@@ -21,6 +21,66 @@ def ping():
 
 
 @frappe.whitelist()
+def register_oauth_client(client_name, redirect_uri, instance_id=None):
+	"""
+	Register (or update) an OAuth 2.0 Client for a console instance.
+
+	Called during console device registration to obtain OAuth credentials
+	for the per-user Authorization Code flow.
+
+	Args:
+		client_name: Display name for the OAuth Client (e.g. "MES Console - MIX-01")
+		redirect_uri: The console's OAuth callback URL
+		instance_id: Optional console instance ID for tracking
+
+	Returns:
+		dict with client_id and (on first registration) client_secret
+	"""
+	if not client_name or not redirect_uri:
+		frappe.throw("client_name and redirect_uri are required.")
+
+	# Check if client already exists for this name
+	existing = frappe.db.get_value("OAuth Client", {"app_name": client_name}, "name")
+
+	if existing:
+		client = frappe.get_doc("OAuth Client", existing)
+		client.redirect_uris = redirect_uri
+		client.default_redirect_uri = redirect_uri
+		client.save(ignore_permissions=True)
+		frappe.db.commit()
+
+		return {
+			"status": "success",
+			"client_id": client.client_id,
+			"message": f"OAuth Client '{client_name}' updated. Secret unchanged."
+		}
+
+	# Create new OAuth Client
+	client = frappe.get_doc({
+		"doctype": "OAuth Client",
+		"app_name": client_name,
+		"scopes": "all openid",
+		"redirect_uris": redirect_uri,
+		"default_redirect_uri": redirect_uri,
+		"grant_type": "Authorization Code",
+		"response_type": "Code",
+		"skip_authorization": 1,  # Trusted first-party app — no user consent screen
+	})
+	client.insert(ignore_permissions=True)
+	frappe.db.commit()
+
+	# Retrieve the auto-generated secret (only returned once)
+	client_secret = client.get_password("client_secret")
+
+	return {
+		"status": "success",
+		"client_id": client.client_id,
+		"client_secret": client_secret,
+		"message": f"OAuth Client '{client_name}' created. Store the secret securely."
+	}
+
+
+@frappe.whitelist()
 def register_console(instance_id, console_url, webhook_secret, console_name=None):
 	"""
 	Register a Console instance for real-time updates.
@@ -67,12 +127,22 @@ def trigger_console_sync(doc, method=None):
 
 
 def notify_consoles(doctype, docname, sync_event):
-	"""Send POST requests to all active registered consoles."""
+	"""Send HMAC-signed POST requests to all active registered consoles.
+
+	Each console has its own webhook_secret (Password field in Console Registry).
+	We compute an HMAC-SHA256 signature over the JSON payload using that secret
+	and send it in the ``X-Hub-Signature-256`` header (GitHub-style).
+
+	The console verifies the signature to authenticate the request — no tokens,
+	no sessions, no custom OAuth. Standard webhook pattern.
+	"""
+	import hashlib
+	import hmac
 	from frappe.integrations.utils import make_post_request
 
 	active_consoles = frappe.get_all(
-		"Console Registry", 
-		filters={"is_active": 1}, 
+		"Console Registry",
+		filters={"is_active": 1},
 		fields=["name", "instance_id", "console_url", "console_name"]
 	)
 
@@ -81,8 +151,8 @@ def notify_consoles(doctype, docname, sync_event):
 		"docname": docname,
 		"event": sync_event
 	}
-	
-	payload_json = json.dumps(payload)
+
+	payload_json = json.dumps(payload, sort_keys=True)
 	data_size = sys.getsizeof(payload_json) / 1024.0
 
 	for console_data in active_consoles:
@@ -103,18 +173,25 @@ def notify_consoles(doctype, docname, sync_event):
 
 		console = frappe.get_doc("Console Registry", console_data.name)
 		try:
-			# Target endpoint on the console (whitelisted method)
 			url = f"{console.console_url}/api/method/shree_polymer_console.shree_polymer_console.sync_handler.trigger_realtime_sync"
-			print(f"🚀 Notifying console {console.instance_id} at {url}...")
-			
+
+			# HMAC-SHA256 signature over the canonical JSON payload
 			secret = console.get_password("webhook_secret")
+			signature = hmac.new(
+				secret.encode("utf-8"),
+				payload_json.encode("utf-8"),
+				hashlib.sha256
+			).hexdigest()
+
 			headers = {
-				"X-Webhook-Secret": secret
+				"Content-Type": "application/json",
+				"X-Hub-Signature-256": f"sha256={signature}",
+				# Keep legacy header for backward compat during migration
+				"X-Webhook-Secret": secret,
 			}
-			
-			# Note: We send the secret in a header for verification
+
 			make_post_request(url, headers=headers, data=payload)
-			
+
 			log.status = "Success"
 			log.response_time_ms = int((time.time() - start_time) * 1000)
 			log.save(ignore_permissions=True)
@@ -122,15 +199,19 @@ def notify_consoles(doctype, docname, sync_event):
 			console.last_ping_time = frappe.utils.now()
 			console.connection_status = "Online"
 			console.save(ignore_permissions=True)
+
 		except Exception as e:
-			print(f"❌ Failed to notify console {console.instance_id}: {str(e)}")
-			
+			error_str = str(e)
+			print(f"❌ Failed to notify console {console.instance_id}: {error_str}")
+
 			log.status = "Failed"
-			log.error_message = str(e)
+			log.error_message = error_str
 			log.response_time_ms = int((time.time() - start_time) * 1000)
 			log.save(ignore_permissions=True)
 
 			console.connection_status = "Offline"
+			if "401" in error_str or "403" in error_str:
+				console.connection_status = "Auth Error"
 			console.save(ignore_permissions=True)
 
 	frappe.db.commit()
@@ -456,17 +537,13 @@ def get_users():
 			pluck="role"
 		)
 		
-		# Fetch password hash for synchronization (Careful: __Auth has no 'modified' column)
-		password_hash = frappe.db.get_value("__Auth", {"doctype": "User", "name": user.name, "fieldname": "password"}, "password", order_by=None)
-		
 		if roles:
 			result.append({
 				"name": user.name,
 				"full_name": user.full_name,
 				"email": user.email,
 				"user_image": user.user_image,
-				"roles": roles,
-				"password_hash": password_hash
+				"roles": roles
 			})
 	return result
 
@@ -1326,3 +1403,204 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 		frappe.log_error(f"Smart stock snapshot failed: {str(e)}", "Sync API Error")
 		raise
 
+
+# ═══════════════════════════════════════════════════════════════
+# COMPOUND INSPECTION SUPPORT APIs
+# ═══════════════════════════════════════════════════════════════
+
+@frappe.whitelist()
+def find_draft_stock_entry(barcode, item_code=None):
+	"""
+	Find a draft (docstatus=0) Manufacture Stock Entry containing this compound barcode.
+	The SE was created by the Mixing Process but left as Draft for QC inspection.
+	
+	Returns: dict with stock_entry name, qty, dc_receipt_id, or None
+	"""
+	# Find Stock Entry Detail rows with this barcode as finished item
+	se_items = frappe.db.sql("""
+		SELECT 
+			sed.parent as stock_entry,
+			sed.item_code,
+			sed.qty,
+			sed.batch_no,
+			sed.spp_batch_number,
+			sed.mix_barcode,
+			se.docstatus,
+			se.stock_entry_type,
+			se.purpose
+		FROM `tabStock Entry Detail` sed
+		INNER JOIN `tabStock Entry` se ON sed.parent = se.name
+		WHERE (sed.mix_barcode = %(barcode)s OR sed.spp_batch_number = %(barcode)s)
+		  AND sed.is_finished_item = 1
+		  AND se.docstatus = 0
+		  AND se.stock_entry_type = 'Manufacture'
+		ORDER BY se.creation DESC
+		LIMIT 1
+	""", {"barcode": barcode}, as_dict=True)
+	
+	if not se_items:
+		return None
+	
+	se_item = se_items[0]
+	stock_entry_name = se_item.stock_entry
+	
+	# Try to find the DCR reference
+	# The DCR tracks which delivery created the raw materials
+	# We look at the Work Order → source materials → DCR chain
+	dc_receipt_id = ""
+	
+	work_order = frappe.db.get_value("Stock Entry", stock_entry_name, "work_order")
+	if work_order:
+		# Check if there's a custom link to DCR on the Work Order or via the source material's DCR
+		# The DCR reference is typically on the source Stock Entry that received the materials
+		# For now, try to find it via the consumption items' batch trail
+		consumption_items = frappe.db.sql("""
+			SELECT sed.mix_barcode, sed.spp_batch_number, sed.item_code
+			FROM `tabStock Entry Detail` sed
+			WHERE sed.parent = %(se)s AND sed.is_finished_item = 0
+			LIMIT 1
+		""", {"se": stock_entry_name}, as_dict=True)
+		
+		if consumption_items:
+			rm_barcode = consumption_items[0].mix_barcode or consumption_items[0].spp_batch_number
+			if rm_barcode:
+				# Find the Material Receipt SE that brought in this raw material
+				receipt_se = frappe.db.sql("""
+					SELECT sed.parent
+					FROM `tabStock Entry Detail` sed
+					INNER JOIN `tabStock Entry` se ON sed.parent = se.name
+					WHERE (sed.mix_barcode = %(barcode)s OR sed.spp_batch_number = %(barcode)s)
+					  AND se.stock_entry_type = 'Material Receipt'
+					  AND se.docstatus = 1
+					ORDER BY se.creation DESC
+					LIMIT 1
+				""", {"barcode": rm_barcode}, as_dict=True)
+				
+				if receipt_se:
+					# Check if this Material Receipt is linked to a DCR
+					# DCR stores its SE reference, or the SE might have a custom link
+					dcr = frappe.db.get_value(
+						"Delivery Challan Receipt",
+						{"stock_entry": receipt_se[0].parent},
+						"name"
+					)
+					if dcr:
+						dc_receipt_id = dcr
+	
+	return {
+		"stock_entry": stock_entry_name,
+		"item_code": se_item.item_code,
+		"qty": float(se_item.qty),
+		"batch_no": se_item.batch_no or se_item.spp_batch_number or barcode,
+		"dc_receipt_id": dc_receipt_id,
+		"work_order": work_order or ""
+	}
+
+
+@frappe.whitelist()
+def get_compound_qc_params(item_code):
+	"""
+	Get QC inspection parameter ranges for a compound item.
+	Reads from the Quality Inspection Template linked to the Item.
+	
+	Returns: dict with min/max values for Hardness, SG, TS2, TC90
+	"""
+	if not item_code:
+		return {}
+	
+	# Get Quality Inspection Template from Item
+	qc_template = frappe.db.get_value("Item", item_code, "quality_inspection_template")
+	if not qc_template:
+		return {"message": f"No QC template linked to {item_code}"}
+	
+	# Get parameters from the template
+	parameters = frappe.db.get_all(
+		"Item Quality Inspection Parameter",
+		filters={"parent": qc_template},
+		fields=["specification", "min_value", "max_value"],
+	)
+	
+	# Map specification names to our field names
+	spec_map = {
+		"HARDNESS":          {"min": "min_hardness", "max": "max_hardness"},
+		"hardness":          {"min": "min_hardness", "max": "max_hardness"},
+		"specific gravity":  {"min": "sg_min", "max": "sg_max"},
+		"SG":                {"min": "sg_min", "max": "sg_max"},
+		"Ts2":               {"min": "ts2_min", "max": "ts2_max"},
+		"TS2":               {"min": "ts2_min", "max": "ts2_max"},
+		"TC 90":             {"min": "tc_90_min", "max": "tc_90_max"},
+		"TC90":              {"min": "tc_90_min", "max": "tc_90_max"},
+	}
+	
+	result = {"qc_template": qc_template}
+	
+	for param in parameters:
+		spec = param.specification
+		if spec in spec_map:
+			result[spec_map[spec]["min"]] = float(param.min_value or 0)
+			result[spec_map[spec]["max"]] = float(param.max_value or 0)
+	
+	return result
+
+
+@frappe.whitelist()
+def get_compound_aging_info(compound_ref, stock_id=None, dc_receipt_id=None):
+	"""
+	Get aging requirement and mixing datetime for a compound.
+	
+	Returns:
+		item_aging: hours required for maturation
+		mixing_datetime: when the mixing happened (from DCR or Stock Entry)
+	"""
+	from frappe.utils import getdate
+	
+	if not compound_ref:
+		return {}
+	
+	# Get aging hours from Item
+	item_aging = frappe.db.get_value("Item", compound_ref, "item_aging")
+	if not item_aging:
+		return {}
+	
+	mixing_datetime = None
+	
+	# Try DCR first (most accurate source)
+	if dc_receipt_id and frappe.db.exists("Delivery Challan Receipt", dc_receipt_id):
+		dcr_data = frappe.db.get_value(
+			"Delivery Challan Receipt",
+			dc_receipt_id,
+			["dc_receipt_date", "mixing_time"],
+			as_dict=True
+		)
+		if dcr_data:
+			date_part = str(getdate(dcr_data.dc_receipt_date)) if dcr_data.dc_receipt_date else None
+			time_part = str(dcr_data.mixing_time) if dcr_data.mixing_time else None
+			if date_part and time_part:
+				# Trim microseconds if present
+				if len(time_part) > 8:
+					time_part = time_part.split('.')[0]
+				mixing_datetime = f"{date_part} {time_part}"
+	
+	# Fallback to Stock Entry posting date/time
+	if not mixing_datetime and stock_id:
+		se_data = frappe.db.get_value(
+			"Stock Entry",
+			stock_id,
+			["posting_date", "posting_time"],
+			as_dict=True
+		)
+		if se_data:
+			date_part = str(getdate(se_data.posting_date)) if se_data.posting_date else None
+			time_part = str(se_data.posting_time) if se_data.posting_time else None
+			if date_part and time_part:
+				if len(time_part) > 8:
+					time_part = time_part.split('.')[0]
+				mixing_datetime = f"{date_part} {time_part}"
+	
+	if not mixing_datetime:
+		return {}
+	
+	return {
+		"item_aging": float(item_aging),
+		"mixing_datetime": mixing_datetime
+	}
