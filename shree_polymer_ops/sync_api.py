@@ -243,7 +243,9 @@ def get_console_bootstrap_data():
 			"operations": get_operations(),
 			"routing": get_routing(),
 			"uoms": get_uoms(),
-			"quality_inspection_templates": get_quality_templates(),
+			"quality_parameters": get_quality_parameters(),
+			"quality_templates": get_quality_templates(),
+			"quality_template_params": get_quality_template_params(),
 			"batch_settings": get_batch_settings(),
 			"open_work_orders": get_open_work_orders(),
 			"open_delivery_notes": get_open_delivery_notes(),
@@ -280,7 +282,48 @@ def get_console_bootstrap_data():
 
 
 
-def get_items():
+@frappe.whitelist()
+def get_master_updates(last_sync_time=None, doctypes=None):
+	"""
+	Get only master data modified since last_sync_time.
+	Granular control over specific doctypes.
+	"""
+	if isinstance(doctypes, str):
+		import json
+		doctypes = json.loads(doctypes)
+	
+	if not doctypes:
+		return {"status": "success", "data": {}}
+
+	result = {}
+	
+	# Mapping of Sync DocType to Retrieval Function
+	mapping = {
+		"Item Group": get_item_groups,
+		"UOM": get_uoms,
+		"Warehouse": get_warehouses,
+		"Item": get_items,
+		"Quality Parameter": get_quality_parameters,
+		"Quality Inspection Template": get_quality_templates,
+		"Quality Template Parameter": get_quality_template_params,
+		"Workstation": get_workstations,
+		"Operation": get_operations,
+		"BOM": get_boms,
+		"Employee": get_employees,
+		"User": get_users
+	}
+
+	for dt in doctypes:
+		if dt in mapping:
+			result[dt] = mapping[dt](last_sync_time=last_sync_time)
+
+	# Special case: BOM Items usually need to sync if BOM modified
+	if "BOM" in result:
+		result["bom_items"] = get_bom_items()
+		
+	return result
+
+def get_items(last_sync_time=None):
 	"""Get comprehensive item data with manufacturing fields."""
 	fields = _get_fields("Item", [
 		"name", "item_code", "item_name", "item_group", "stock_uom", 
@@ -292,31 +335,42 @@ def get_items():
 		"inspection_required_before_purchase", "quality_inspection_template",
 		"inspection_required_before_delivery", "include_item_in_manufacturing",
 		"is_sub_contracted_item", "default_bom", "allow_alternative_item",
-		"is_stock_item"
+		"is_stock_item", "item_aging", "modified"
 	])
 	
-	return frappe.get_all("Item", fields=fields, filters={"disabled": 0})
+	filters = {"disabled": 0}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
+		
+	return frappe.get_all("Item", fields=fields, filters=filters)
 
 
-def get_item_groups():
+def get_item_groups(last_sync_time=None):
 	"""Get item groups with hierarchical structure."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
 	return frappe.get_all(
 		"Item Group",
-		fields=["name", "parent_item_group", "is_group"],
+		filters=filters,
+		fields=["name", "parent_item_group", "is_group", "modified"],
 		limit=500
 	)
 
 
-def get_boms():
+def get_boms(last_sync_time=None):
 	"""Get Bill of Materials with all manufacturing details."""
+	filters = {"is_active": 1}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
 	boms = frappe.get_all(
 		"BOM",
-		filters={"is_active": 1},
+		filters=filters,
 		fields=[
 			"name", "item", "item_name", "quantity", "uom", "with_operations",
 			"routing", "allow_alternative_item", "transfer_material_against",
 			"rm_cost_as_per", "process_loss_percentage", "process_loss_qty",
-			"is_default"
+			"is_default", "modified"
 		],
 		limit=5000
 	)
@@ -360,29 +414,34 @@ def get_bom_items(bom_name=None):
 	)
 
 
-def get_warehouses():
+def get_warehouses(last_sync_time=None):
 	"""Get warehouses with hierarchical structure and types."""
 	fields = _get_fields("Warehouse", [
 		"name", "warehouse_name", "parent_warehouse", "is_group",
-		"warehouse_type", "company", "account"
+		"warehouse_type", "company", "account", "modified"
 	])
+	filters = {"disabled": 0}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
 	return frappe.get_all(
 		"Warehouse",
-		filters={"disabled": 0},
+		filters=filters,
 		fields=fields,
 		limit=500
 	)
 
 
-def get_workstations():
+def get_workstations(last_sync_time=None):
 	"""Get workstations with production capacity details."""
 	fields = _get_fields("Workstation", [
 		"name", "workstation_name", "workstation_type", "production_capacity",
 		"hour_rate", "hour_rate_electricity", "hour_rate_consumable", 
-		"hour_rate_rent", "hour_rate_labour", "holiday_list", "description"
+		"hour_rate_rent", "hour_rate_labour", "holiday_list", "description", "modified"
 	])
-	
-	return frappe.get_all("Workstation", fields=fields)
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
+	return frappe.get_all("Workstation", fields=fields, filters=filters)
 
 
 def get_workstation_working_hours(workstation_name=None):
@@ -402,19 +461,21 @@ def get_workstation_working_hours(workstation_name=None):
 
 
 @frappe.whitelist()
-def get_operations():
+def get_operations(last_sync_time=None):
 	"""Get manufacturing operations master."""
 	meta = frappe.get_meta("Operation")
 	filters = {}
 	if meta.has_field("disabled"):
 		filters["disabled"] = 0
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
 		
 	return frappe.get_all(
 		"Operation",
 		filters=filters,
 		fields=[
 			"name", "workstation", "description", "is_corrective_operation",
-			"batch_size"
+			"batch_size", "modified"
 		],
 		limit=500
 	)
@@ -441,11 +502,15 @@ def get_routing_operations(routing_name=None):
 	return frappe.get_all("BOM Operation", filters=filters, fields=fields)
 
 
-def get_uoms():
+def get_uoms(last_sync_time=None):
 	"""Get Units of Measure with conversion factors."""
+	filters = {"enabled": 1}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
 	return frappe.get_all(
 		"UOM",
-		fields=["name", "must_be_whole_number", "enabled"],
+		filters=filters,
+		fields=["name", "must_be_whole_number", "enabled", "modified"],
 		limit=1000
 	)
 
@@ -459,12 +524,28 @@ def get_uom_conversions():
 	)
 
 
-def get_quality_templates():
+def get_quality_templates(last_sync_time=None):
 	"""Get Quality Inspection Templates."""
-	fields = _get_fields("Quality Inspection Template", [
-		"name", "quality_inspection_template_name", "description"
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
+	return frappe.get_all("Quality Inspection Template", filters=filters, fields=["name", "modified"])
+
+def get_quality_parameters(last_sync_time=None):
+	"""Get Quality Inspection Parameters."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
+	return frappe.get_all("Quality Inspection Parameter", filters=filters, fields=["name", "description", "parameter_group", "modified"])
+
+def get_quality_template_params(last_sync_time=None):
+	"""Get child parameters for all templates."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
+	return frappe.get_all("Item Quality Inspection Parameter", filters=filters, fields=[
+		"parent", "specification", "numeric", "min_value", "max_value", "value", "acceptance_formula", "modified"
 	])
-	return frappe.get_all("Quality Inspection Template", fields=fields)
 
 
 def get_batch_settings():
@@ -523,11 +604,15 @@ def get_open_delivery_notes():
 	)
 
 
-def get_users():
+def get_users(last_sync_time=None):
 	"""Get users with Manufacturing or Stock roles for console access."""
+	filters = {"enabled": 1, "user_type": "System User"}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
+		
 	users = frappe.get_all("User",
-		filters={"enabled": 1, "user_type": "System User"},
-		fields=["name", "full_name", "email", "user_image"]
+		filters=filters,
+		fields=["name", "full_name", "email", "user_image", "modified"]
 	)
 	
 	result = []
@@ -543,17 +628,21 @@ def get_users():
 				"full_name": user.full_name,
 				"email": user.email,
 				"user_image": user.user_image,
-				"roles": roles
+				"roles": roles,
+				"modified": user.modified
 			})
 	return result
 
 
-def get_employees():
+def get_employees(last_sync_time=None):
 	"""Get active employees for labor attribution."""
+	filters = {"status": "Active"}
+	if last_sync_time:
+		filters["modified"] = [">", last_sync_time]
 	return frappe.get_all(
 		"Employee",
-		filters={"status": "Active"},
-		fields=["name", "employee_name", "user_id", "designation", "branch", "department"]
+		filters=filters,
+		fields=["name", "employee_name", "user_id", "designation", "branch", "department", "modified"]
 	)
 
 
