@@ -45,7 +45,8 @@ def register_oauth_client(client_name, redirect_uri, instance_id=None):
 	if existing:
 		client = frappe.get_doc("OAuth Client", existing)
 		client.redirect_uris = redirect_uri
-		client.default_redirect_uri = redirect_uri
+		# Take the first one as default if multiple provided
+		client.default_redirect_uri = redirect_uri.split()[0] if redirect_uri else ""
 		client.save(ignore_permissions=True)
 		frappe.db.commit()
 
@@ -61,7 +62,7 @@ def register_oauth_client(client_name, redirect_uri, instance_id=None):
 		"app_name": client_name,
 		"scopes": "all openid",
 		"redirect_uris": redirect_uri,
-		"default_redirect_uri": redirect_uri,
+		"default_redirect_uri": redirect_uri.split()[0] if redirect_uri else "",
 		"grant_type": "Authorization Code",
 		"response_type": "Code",
 		"skip_authorization": 1,  # Trusted first-party app — no user consent screen
