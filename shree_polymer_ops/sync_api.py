@@ -313,14 +313,23 @@ def get_master_updates(last_sync_time=None, doctypes=None):
 		"User": get_users
 	}
 
+	# 1. Capture server time immediately to ensure consistent deltas
+	server_time = frappe.utils.now()
+
 	for dt in doctypes:
 		if dt in mapping:
 			result[dt] = mapping[dt](last_sync_time=last_sync_time)
 
-	# Special case: BOM Items usually need to sync if BOM modified
-	if "BOM" in result:
-		result["bom_items"] = get_bom_items()
+	# 2. Optimized Child Tables: Only pull children for the parents in the current delta
+	if "BOM" in result and result["BOM"]:
+		bom_names = [b.name for b in result["BOM"]]
+		result["bom_items"] = get_bom_items(bom_names=bom_names)
+	
+	if "Quality Inspection Template" in result and result["Quality Inspection Template"]:
+		template_names = [t.name for t in result["Quality Inspection Template"]]
+		result["Quality Template Parameter"] = get_quality_template_params(template_names=template_names)
 		
+	result["server_time"] = server_time
 	return result
 
 def get_items(last_sync_time=None):
@@ -394,11 +403,13 @@ def get_boms(last_sync_time=None):
 	return boms
 
 
-def get_bom_items(bom_name=None):
+def get_bom_items(bom_name=None, bom_names=None):
 	"""Get BOM items (raw materials) for specific BOM or all active BOMs."""
 	filters = {}
 	if bom_name:
 		filters["parent"] = bom_name
+	if bom_names:
+		filters["parent"] = ["in", bom_names]
 	
 	fields = _get_fields("BOM Item", [
 		"parent", "item_code", "item_name", "qty", "rate", "amount",
@@ -538,11 +549,14 @@ def get_quality_parameters(last_sync_time=None):
 		filters["modified"] = [">", last_sync_time]
 	return frappe.get_all("Quality Inspection Parameter", filters=filters, fields=["name", "description", "parameter_group", "modified"])
 
-def get_quality_template_params(last_sync_time=None):
+def get_quality_template_params(last_sync_time=None, template_names=None):
 	"""Get child parameters for all templates."""
 	filters = {}
 	if last_sync_time:
 		filters["modified"] = [">", last_sync_time]
+	if template_names:
+		filters["parent"] = ["in", template_names]
+		
 	return frappe.get_all("Item Quality Inspection Parameter", filters=filters, fields=[
 		"parent", "specification", "numeric", "min_value", "max_value", "value", "acceptance_formula", "modified"
 	])
