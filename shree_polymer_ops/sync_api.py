@@ -753,7 +753,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	frappe.db.sql("SET SQL_BIG_SELECTS=1")
 	
 	warehouses = warehouse_filters or _get_relevant_warehouses()
-	item_groups = item_group_filters or ["Compound", "Master Batch", "Finished Product", "Plastisizer", "Rubber", "Carbon", "Chemicals", "Pre-Form", "Chemical"]
+	item_groups = item_group_filters or ["Compound", "Master Batch", "Batch", "Finished Product", "Plastisizer", "Rubber", "Carbon", "Chemicals", "Pre-Form", "Chemical"]
 	
 	if isinstance(warehouses, str): warehouses = [warehouses]
 	if isinstance(item_groups, str): item_groups = [item_groups]
@@ -773,43 +773,40 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
 	group_placeholders = ", ".join(["%s"] * len(item_groups))
 	
-	# BIN-DRIVEN QUERY: Drive from Bin table (few thousand rows) instead of SLE (1.6M rows)
+	# INDEXED AGGREGATION QUERY: Join Bin -> SLE directly (avoiding 1.8M row subquery)
 	query = f"""
 		SELECT 
-			bin_data.item_code,
+			bin.item_code,
 			item.item_name,
-			bin_data.warehouse,
-			sle.actual_qty,
-			bin_data.reserved_qty,
-			bin_data.ordered_qty,
-			bin_data.planned_qty,
-			bin_data.projected_qty,
+			bin.warehouse,
+			SUM(sle.actual_qty) as actual_qty,
+			bin.reserved_qty,
+			bin.ordered_qty,
+			bin.planned_qty,
+			bin.projected_qty,
 			item.valuation_rate,
 			{", ".join(batch_fields)},
 			item.stock_uom,
 			item.has_batch_no,
 			item.item_group,
 			ware.warehouse_type
-		FROM (
-			SELECT item_code, warehouse, reserved_qty, ordered_qty, planned_qty, projected_qty
-			FROM `tabBin`
-			WHERE warehouse IN ({warehouse_placeholders}) AND actual_qty > 0
-		) bin_data
-		INNER JOIN `tabItem` item ON bin_data.item_code = item.name
-		INNER JOIN `tabWarehouse` ware ON bin_data.warehouse = ware.name
-		INNER JOIN (
-			SELECT item_code, warehouse, batch_no, SUM(actual_qty) as actual_qty
-			FROM `tabStock Ledger Entry`
-			WHERE is_cancelled = 0
-			GROUP BY item_code, warehouse, batch_no
-			HAVING SUM(actual_qty) > 0
-		) sle ON sle.item_code = bin_data.item_code AND sle.warehouse = bin_data.warehouse
+		FROM `tabBin` bin
+		INNER JOIN `tabItem` item ON bin.item_code = item.name
+		INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
+		INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
 		LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
 		WHERE 
-			item.item_group IN ({group_placeholders})
+			bin.warehouse IN ({warehouse_placeholders})
+			AND bin.actual_qty > 0
+			AND item.item_group IN ({group_placeholders})
 			AND item.disabled = 0
+			AND sle.is_cancelled = 0
+		GROUP BY 
+			bin.item_code, bin.warehouse, sle.batch_no
+		HAVING 
+			SUM(sle.actual_qty) > 0
 		ORDER BY 
-			bin_data.item_code, bin_data.warehouse, batch.creation DESC
+			bin.item_code, bin.warehouse, batch.creation DESC
 	"""
 	
 	params = list(warehouses) + list(item_groups)
