@@ -311,7 +311,8 @@ def get_master_updates(last_sync_time=None, doctypes=None):
 		"Operation": get_operations,
 		"BOM": get_boms,
 		"Employee": get_employees,
-		"User": get_users
+		"User": get_users,
+		"Batch": get_batches
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
@@ -353,6 +354,20 @@ def get_items(last_sync_time=None):
 		filters["modified"] = [">=", last_sync_time]
 		
 	return frappe.get_all("Item", fields=fields, filters=filters)
+
+
+def get_batches(last_sync_time=None):
+	"""Get batch data for synchronization."""
+	fields = _get_fields("Batch", [
+		"name", "item_code", "batch_id", "expiry_date", 
+		"manufacturing_date", "spp_batch_no", "barcode", "disabled", "modified"
+	])
+	
+	filters = {"disabled": 0}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+		
+	return frappe.get_all("Batch", fields=fields, filters=filters, limit=1000, order_by="modified asc")
 
 
 def get_item_groups(last_sync_time=None):
@@ -1349,21 +1364,11 @@ def _get_relevant_warehouses():
 @frappe.whitelist()
 def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 	"""
-	Smart stock sync: Combines Stock Entry Detail (barcodes) + Stock Ledger Entry (balances).
+	Smart stock sync: Full positive stock snapshot + recent zero-stock barcoded entries.
 	
-	This ensures all recent barcodes are synced to console, even if current stock is zero.
-	Operators will get "Out of Stock" instead of "Unknown Barcode" for valid labels.
-	
-	Args:
-		warehouse_filters: Optional list of warehouse names to filter
-		since_days: Number of days to look back for barcode history (default 30)
-		
-	Returns:
-		{
-			"timestamp": "2026-01-23 10:00:00",
-			"record_count": 1500,
-			"data": [...]
-		}
+	This ensures Console gets ALL positive stock (fixing the 5311 vs 2150 discrepancy),
+	while still including recently consumed barcoded items so operators scan "Out of Stock"
+	instead of "Unknown Barcode".
 	"""
 	import datetime
 	import time
@@ -1377,21 +1382,20 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 		if isinstance(warehouses, str):
 			warehouses = [warehouses]
 		
-		if not warehouses:
-			# Log empty result
-			log_sync_request(
-				request_type="Smart Snapshot",
-				status="Success",
-				record_count=0,
-				warehouse_count=0,
-				response_time_ms=int((time.time() - start_time) * 1000),
-				sync_mode="smart"
-			)
-			return {"timestamp": now(), "record_count": 0, "data": []}
+		# 1. Get full snapshot of all positive stock
+		full_snapshot_result = get_full_stock_snapshot(warehouse_filters=warehouses)
+		all_data = full_snapshot_result.get("data", [])
 		
+		# Track existing batch keys to avoid duplicates
+		existing_keys = set((r.get("item_code"), r.get("warehouse"), r.get("batch_no")) for r in all_data)
+		
+		if not warehouses:
+			return {"timestamp": now(), "record_count": 0, "data": []}
+			
 		warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
 		
-		# Step 1: Get all recent barcoded entries from Stock Entry Detail
+		# 2. Get recent barcoded entries from Stock Entry Detail
+		# We ONLY care about ones that aren't already in the positive stock snapshot
 		barcode_query = f"""
 			SELECT DISTINCT
 				SD.mix_barcode as barcode,
@@ -1417,69 +1421,40 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 		params = list(warehouses) + [since_days]
 		barcode_data = frappe.db.sql(barcode_query, tuple(params), as_dict=True)
 		
-		print(f"📊 [Smart Sync] Found {len(barcode_data)} barcoded entries from last {since_days} days")
-		
-		# Step 2: Get current stock balances for these items
-		if barcode_data:
-			# Build list of unique (item_code, warehouse, batch_no) tuples
-			batch_keys = set()
-			for record in barcode_data:
-				batch_keys.add((record.item_code, record.warehouse, record.batch_no))
-			
-			print(f"🔍 [Smart Sync] Fetching balances for {len(batch_keys)} unique batches...")
-			
-			# Fetch stock balances using Serial and Batch Bundle system
-			stock_balances = {}
-			for item_code, warehouse, batch_no in batch_keys:
-				# Try new Serial and Batch Bundle system first
-				balance_via_bundle = _get_batch_balance_via_bundle(item_code, warehouse, batch_no)
-				if balance_via_bundle:
-					key = (item_code, warehouse, batch_no)
-					stock_balances[key] = balance_via_bundle
-				else:
-					# Fallback to old system if bundle returns nothing
-					balances = _get_all_batches_balance(item_code, warehouse, batch_no)
-					if balances:
-						key = (item_code, warehouse, batch_no)
-						stock_balances[key] = balances[0]
-			
-			# Step 3: Merge barcode data with stock balances
-			for record in barcode_data:
-				# Convert date/datetime to string
-				for key, value in record.items():
-					if isinstance(value, (datetime.date, datetime.datetime)):
-						record[key] = str(value)
-				
-				key = (record.item_code, record.warehouse, record.batch_no)
-				balance = stock_balances.get(key, {})
-				
-				# Ensure balance values are also serializable
-				for k, v in balance.items():
+		# 3. Filter and append zero-stock entries
+		zero_stock_appended = 0
+		for record in barcode_data:
+			key = (record.item_code, record.warehouse, record.batch_no)
+			if key not in existing_keys:
+				# Convert dates to string
+				for k, v in record.items():
 					if isinstance(v, (datetime.date, datetime.datetime)):
-						balance[k] = str(v)
+						record[k] = str(v)
 				
-				# Set quantities (default to 0 if no stock)
-				record['actual_qty'] = balance.get('actual_qty', 0) or 0
-				record['reserved_qty'] = balance.get('reserved_qty', 0) or 0
-				record['available_qty'] = record['actual_qty'] - record['reserved_qty']
-				record['projected_qty'] = balance.get('projected_qty', 0) or 0
-				record['valuation_rate'] = balance.get('valuation_rate', 0) or 0
+				# Explicitly set zero stock
+				record['actual_qty'] = 0
+				record['reserved_qty'] = 0
+				record['available_qty'] = 0
+				record['projected_qty'] = 0
+				record['valuation_rate'] = 0
+				record['batch_expiry'] = None
+				record['batch_manufacturing_date'] = None
 				
-				# Batch expiry info (if available from balance query)
-				record['batch_expiry'] = balance.get('batch_expiry')
-				record['batch_manufacturing_date'] = balance.get('batch_manufacturing_date')
+				all_data.append(record)
+				existing_keys.add(key)
+				zero_stock_appended += 1
 		
-		print(f"✅ [Smart Sync] Prepared {len(barcode_data)} records for console sync")
+		print(f"✅ [Smart Sync] Combined {len(all_data) - zero_stock_appended} positive stock items + {zero_stock_appended} zero-stock recent barcodes.")
 		
 		# Calculate response metrics
 		response_time_ms = int((time.time() - start_time) * 1000)
-		data_size_kb = sys.getsizeof(barcode_data) / 1024
+		data_size_kb = sys.getsizeof(str(all_data)) / 1024
 		
 		# Log successful request
 		log_sync_request(
 			request_type="Smart Snapshot",
 			status="Success",
-			record_count=len(barcode_data),
+			record_count=len(all_data),
 			warehouse_count=len(warehouses),
 			response_time_ms=response_time_ms,
 			data_size_kb=round(data_size_kb, 2),
@@ -1490,9 +1465,9 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 		return {
 			"timestamp": now(),
 			"warehouse_count": len(warehouses),
-			"record_count": len(barcode_data),
-			"data": barcode_data,
-			"sync_mode": "smart"
+			"record_count": len(all_data),
+			"data": all_data,
+			"sync_mode": "smart combined"
 		}
 		
 	except Exception as e:
