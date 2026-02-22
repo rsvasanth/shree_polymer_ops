@@ -752,7 +752,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	"""
 	frappe.db.sql("SET SQL_BIG_SELECTS=1")
 	
-	warehouses = warehouse_filters or _get_relevant_warehouses()
+	warehouses = warehouse_filters or get_relevant_warehouses()
 	item_groups = item_group_filters or ["Compound", "Master Batch", "Batch", "Finished Product", "Plastisizer", "Rubber", "Carbon", "Chemicals", "Pre-Form", "Chemical"]
 	
 	if isinstance(warehouses, str): warehouses = [warehouses]
@@ -773,63 +773,159 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
 	group_placeholders = ", ".join(["%s"] * len(item_groups))
 	
-	# INDEXED AGGREGATION QUERY: Join Bin -> SLE directly (avoiding 1.8M row subquery)
+	# INDEXED HYBRID QUERY: Aggregates from both Legacy SLE and v15 SABB tables
+	# Refactored for speed (tabBin driver) and v15 compatibility (SABB join)
 	query = f"""
 		SELECT 
-			bin.item_code,
-			item.item_name,
-			bin.warehouse,
-			SUM(sle.actual_qty) as actual_qty,
-			bin.reserved_qty,
-			bin.ordered_qty,
-			bin.planned_qty,
-			bin.projected_qty,
-			item.valuation_rate,
-			{", ".join(batch_fields)},
-			item.stock_uom,
-			item.has_batch_no,
-			item.item_group,
-			ware.warehouse_type
-		FROM `tabBin` bin
-		INNER JOIN `tabItem` item ON bin.item_code = item.name
-		INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-		INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
-		LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
-		WHERE 
-			bin.warehouse IN ({warehouse_placeholders})
-			AND bin.actual_qty > 0
-			AND item.item_group IN ({group_placeholders})
-			AND item.disabled = 0
-			AND sle.is_cancelled = 0
+			data.item_code,
+			data.item_name,
+			data.warehouse,
+			SUM(data.actual_qty) as actual_qty,
+			data.reserved_qty,
+			data.ordered_qty,
+			data.planned_qty,
+			data.projected_qty,
+			data.valuation_rate,
+			data.batch_no,
+			data.batch_expiry,
+			data.batch_manufacturing_date,
+			MAX(data.spp_batch_no) as spp_batch_no,
+			MAX(data.barcode) as barcode,
+			data.stock_uom,
+			data.has_batch_no,
+			data.item_group,
+			data.warehouse_type
+		FROM (
+			-- 1. Legacy SLE Batches (where batch_no exists in SLE)
+			SELECT 
+				bin.item_code,
+				item.item_name,
+				bin.warehouse,
+				sle.actual_qty as actual_qty,
+				bin.reserved_qty,
+				bin.ordered_qty,
+				bin.planned_qty,
+				bin.projected_qty,
+				item.valuation_rate,
+				batch.name as batch_no,
+				batch.expiry_date as batch_expiry,
+				batch.manufacturing_date as batch_manufacturing_date,
+				NULL as spp_batch_no,
+				batch.barcode_text as barcode,
+				item.stock_uom,
+				item.has_batch_no,
+				item.item_group,
+				ware.warehouse_type
+			FROM `tabBin` bin
+			INNER JOIN `tabItem` item ON bin.item_code = item.name
+			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
+			INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
+			LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
+			WHERE 
+				bin.warehouse IN ({warehouse_placeholders})
+				AND item.item_group IN ({group_placeholders})
+				AND item.has_batch_no = 1
+				AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
+				AND sle.is_cancelled = 0
+				AND item.disabled = 0
+
+			UNION ALL
+
+			-- 2. Modern v15 SABB Batches (joined via Serial and Batch Bundle + Stock Entry Detail for Barcodes)
+			SELECT 
+				bin.item_code,
+				item.item_name,
+				bin.warehouse,
+				sbe.qty as actual_qty,
+				bin.reserved_qty,
+				bin.ordered_qty,
+				bin.planned_qty,
+				bin.projected_qty,
+				item.valuation_rate,
+				sbe.batch_no as batch_no,
+				batch.expiry_date as batch_expiry,
+				batch.manufacturing_date as batch_manufacturing_date,
+				sed.spp_batch_number as spp_batch_no,
+				sed.mix_barcode as barcode,
+				item.stock_uom,
+				item.has_batch_no,
+				item.item_group,
+				ware.warehouse_type
+			FROM `tabBin` bin
+			INNER JOIN `tabItem` item ON bin.item_code = item.name
+			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
+			INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
+			INNER JOIN `tabSerial and Batch Bundle` sabb ON sle.serial_and_batch_bundle = sabb.name
+			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sabb.name
+			LEFT JOIN `tabStock Entry Detail` sed ON sabb.voucher_no = sed.parent AND sabb.voucher_detail_no = sed.name
+			LEFT JOIN `tabBatch` batch ON sbe.batch_no = batch.name
+			WHERE 
+				bin.warehouse IN ({warehouse_placeholders})
+				AND item.item_group IN ({group_placeholders})
+				AND item.has_batch_no = 1
+				AND (sle.batch_no IS NULL OR sle.batch_no = '')
+				AND sle.is_cancelled = 0
+				AND item.disabled = 0
+
+			UNION ALL
+
+			-- 3. Non-Batch Items (Direct from Bin for speed)
+			SELECT 
+				bin.item_code,
+				item.item_name,
+				bin.warehouse,
+				bin.actual_qty as actual_qty,
+				bin.reserved_qty,
+				bin.ordered_qty,
+				bin.planned_qty,
+				bin.projected_qty,
+				item.valuation_rate,
+				NULL as batch_no,
+				NULL as batch_expiry,
+				NULL as batch_manufacturing_date,
+				NULL as spp_batch_no,
+				NULL as barcode,
+				item.stock_uom,
+				item.has_batch_no,
+				item.item_group,
+				ware.warehouse_type
+			FROM `tabBin` bin
+			INNER JOIN `tabItem` item ON bin.item_code = item.name
+			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
+			WHERE 
+				bin.warehouse IN ({warehouse_placeholders})
+				AND item.item_group IN ({group_placeholders})
+				AND item.has_batch_no = 0
+				AND bin.actual_qty > 0
+				AND item.disabled = 0
+		) data
 		GROUP BY 
-			bin.item_code, bin.warehouse, sle.batch_no
+			data.item_code, data.warehouse, data.batch_no
 		HAVING 
-			SUM(sle.actual_qty) > 0
+			SUM(data.actual_qty) > 0
 		ORDER BY 
-			bin.item_code, bin.warehouse, batch.creation DESC
+			data.item_code, data.warehouse
 	"""
 	
-	params = list(warehouses) + list(item_groups)
+	params = list(warehouses) + list(item_groups) + list(warehouses) + list(item_groups) + list(warehouses) + list(item_groups)
 	snapshot = frappe.db.sql(query, tuple(params), as_dict=True)
 	
-	# Bulk fetch barcodes/spp_batch_numbers from Stock Entry Detail for those batches
-	batch_nos = [r.batch_no for r in snapshot if r.batch_no]
+	# Bulk fetch barcodes/spp_batch_numbers only for LEGACY batches that didn't have them in batch table
+	# This is a fallback for older data where barcodes were only on Stock Entry Detail
+	legacy_batch_nos = [r.batch_no for r in snapshot if r.batch_no and not r.get("barcode")]
 	sed_info_map = {}
-	if batch_nos:
-		# Process in chunks of 1000 to avoid SQL length limits
-		for i in range(0, len(batch_nos), 1000):
-			chunk = batch_nos[i:i+1000]
+	if legacy_batch_nos:
+		for i in range(0, len(legacy_batch_nos), 1000):
+			chunk = legacy_batch_nos[i:i+1000]
 			sed_info = frappe.db.sql(f"""
 				SELECT 
-					batch_no, mix_barcode, spp_batch_number, creation
+					batch_no, mix_barcode, spp_batch_number
 				FROM 
 					`tabStock Entry Detail`
 				WHERE 
 					batch_no IN ({", ".join(["%s"] * len(chunk))})
 					AND docstatus = 1
 					AND creation > DATE_SUB(NOW(), INTERVAL 12 MONTH)
-					AND (mix_barcode IS NOT NULL AND mix_barcode != ''
-						 OR spp_batch_number IS NOT NULL AND spp_batch_number != '')
 				ORDER BY creation DESC
 			""", tuple(chunk), as_dict=True)
 			
@@ -1338,7 +1434,8 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 	return records
 
 
-def _get_relevant_warehouses():
+@frappe.whitelist()
+def get_relevant_warehouses():
 	"""
 	Get list of warehouses relevant for console sync.
 	Filters out disabled warehouses and warehouse groups.
@@ -1359,7 +1456,7 @@ def _get_relevant_warehouses():
 
 
 @frappe.whitelist()
-def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
+def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero_stock=True):
 	"""
 	Smart stock sync: Full positive stock snapshot + recent zero-stock barcoded entries.
 	
@@ -1375,7 +1472,7 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 	start_time = time.time()
 	
 	try:
-		warehouses = warehouse_filters or _get_relevant_warehouses()
+		warehouses = warehouse_filters or get_relevant_warehouses()
 		if isinstance(warehouses, str):
 			warehouses = [warehouses]
 		
@@ -1383,6 +1480,15 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30):
 		full_snapshot_result = get_full_stock_snapshot(warehouse_filters=warehouses)
 		all_data = full_snapshot_result.get("data", [])
 		
+		if not include_zero_stock:
+			return {
+				"timestamp": now(),
+				"warehouse_count": len(warehouses),
+				"record_count": len(all_data),
+				"data": all_data,
+				"sync_mode": "positive stock only"
+			}
+
 		# Track existing batch keys to avoid duplicates
 		existing_keys = set((r.get("item_code"), r.get("warehouse"), r.get("batch_no")) for r in all_data)
 		
