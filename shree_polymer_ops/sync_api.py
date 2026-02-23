@@ -191,7 +191,7 @@ def notify_consoles(doctype, docname, sync_event):
 				"X-Webhook-Secret": secret,
 			}
 
-			make_post_request(url, headers=headers, data=payload)
+			make_post_request(url, headers=headers, data=payload_json)
 
 			log.status = "Success"
 			log.response_time_ms = int((time.time() - start_time) * 1000)
