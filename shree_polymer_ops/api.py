@@ -133,12 +133,33 @@ class TransactionEngine:
 
 			# 2. Initialize Persistent Log
 			self.log = self._create_log()
+			self._save_with_retry(self.log)
 			frappe.db.commit() # Ensure log exists even if business logic fails
 			
 		except Exception as log_error:
 			if not isinstance(log_error, frappe.ValidationError):
 				frappe.log_error(f"Failed to initialize transaction log: {str(log_error)}")
 			raise
+
+	def _save_with_retry(self, doc, action="save", max_retries=3):
+		"""Save or insert a document with retries for TimestampMismatchError."""
+		import time
+		for i in range(max_retries):
+			try:
+				if action == "insert":
+					doc.insert(ignore_permissions=True)
+				elif action == "submit":
+					doc.submit()
+				else:
+					doc.save(ignore_permissions=True)
+				return doc
+			except frappe.exceptions.TimestampMismatchError:
+				if i == max_retries - 1:
+					raise
+				time.sleep(0.5)
+				doc.reload()
+			except Exception:
+				raise
 
 		try:
 			# 3. Business Logic Execution
@@ -148,6 +169,17 @@ class TransactionEngine:
 				step_id = step.get('step_id')
 				action = step.get('action')
 				params = step.get('params', {})
+				
+				# G16: Conditional action support — skip step if condition is falsy
+				condition = step.get('condition')
+				if condition:
+					if not self._eval_condition(condition):
+						self.step_results[step_id] = {"skipped": True, "reason": f"Condition not met: {condition}"}
+						frappe.log_error(
+							title=f"TransactionEngine Step Skipped: {step_id}",
+							message=f"Condition '{condition}' evaluated to False. Step skipped."
+						)
+						continue
 				
 				# Resolve placeholders (e.g., {{step_1.name}})
 				resolved_params = self._resolve_placeholders(params)
@@ -396,6 +428,47 @@ class TransactionEngine:
 				
 		return value
 	
+	def _eval_condition(self, condition: str) -> bool:
+		"""
+		Safely evaluate a condition expression against the current context + step results.
+		
+		Supported patterns:
+		  - Simple equality:  status == 'Accepted'
+		  - Truthy check:     no_enough_aging
+		  - Boolean OR:       no_enough_hardness OR no_enough_sg
+		
+		The evaluation context includes:
+		  - All keys from self.context (e.g., status, operator_id)
+		  - All step_id keys from self.step_results
+		
+		Returns True if condition passes, False if it does not.
+		Fails SAFE: returns True on evaluation error (step will execute).
+		"""
+		try:
+			# Build a flat evaluation namespace from context + step results
+			eval_ctx = {}
+			eval_ctx.update(self.context)
+			for k, v in self.step_results.items():
+				if isinstance(v, dict):
+					# Expose step result fields directly AND as step_id.field
+					for field, val in v.items():
+						eval_ctx[field] = val
+				eval_ctx[k] = v
+			
+			# Replace OR/AND with Python operators for eval
+			py_condition = condition.replace(" OR ", " or ").replace(" AND ", " and ")
+			
+			# Restrict builtins for safety
+			result = eval(py_condition, {"__builtins__": {}}, eval_ctx)  # noqa: S307
+			return bool(result)
+		except Exception as e:
+			# Fail safe: if we can't evaluate, allow the step to run
+			frappe.log_error(
+				title="TransactionEngine _eval_condition failed",
+				message=f"condition='{condition}' error={str(e)} — defaulting to True (step will execute)"
+			)
+			return True
+
 	def _execute_action(self, action: str, params: Dict[str, Any]) -> Any:
 		"""
 		Dispatches the requested action to the appropriate handler.
@@ -493,7 +566,7 @@ class TransactionEngine:
 			
 		# ERPNext v15 SABB Cleanup
 		self._clear_legacy_stock_fields(doc)
-		doc.insert(ignore_permissions=True)
+		self._save_with_retry(doc, action="insert")
 		
 		# Pre-submission methods
 		for method in run_methods:
@@ -503,7 +576,7 @@ class TransactionEngine:
 				doc.run_method(method.get('method'), **method.get('args', {}))
 		
 		if run_methods:
-			doc.save(ignore_permissions=True)
+			self._save_with_retry(doc, action="save")
 			
 		# Track impacted keys from the final document after insert
 		self._track_impacted_keys(doc)
@@ -512,7 +585,7 @@ class TransactionEngine:
 			if doc.doctype == "Stock Entry":
 				doc.reload() # Get bundles created during insert
 			self._clear_legacy_stock_fields(doc)
-			doc.submit()
+			self._save_with_retry(doc, action="submit")
 			
 			# Re-track after submit to catch any batch numbers generated during submission
 			self._track_impacted_keys(doc)
@@ -718,9 +791,9 @@ class TransactionEngine:
 			elif isinstance(m_info, dict):
 				doc.run_method(m_info.get('method'), **m_info.get('args', {}))
 		
-		doc.save(ignore_permissions=True)
+		self._save_with_retry(doc, action="save")
 		if params.get('__submit'):
-			doc.submit()
+			self._save_with_retry(doc, action="submit")
 		
 		self._track_impacted_keys(doc)
 		return doc.as_dict()
