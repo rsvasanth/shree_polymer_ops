@@ -36,6 +36,9 @@ def register_oauth_client(client_name, redirect_uri, instance_id=None):
 	Returns:
 		dict with client_id and (on first registration) client_secret
 	"""
+	# Security: Only System Managers can register OAuth clients
+	frappe.only_for("System Manager")
+	
 	if not client_name or not redirect_uri:
 		frappe.throw("client_name and redirect_uri are required.")
 
@@ -87,6 +90,9 @@ def register_console(instance_id, console_url, webhook_secret, console_name=None
 	Register a Console instance for real-time updates.
 	Called by the Console on startup or manual registration.
 	"""
+	# Security: Only System Managers can register consoles
+	frappe.only_for("System Manager")
+	
 	if not instance_id or not console_url or not webhook_secret:
 		frappe.throw("Instance ID, Console URL, and Webhook Secret are required.")
 	
@@ -187,8 +193,7 @@ def notify_consoles(doctype, docname, sync_event):
 			headers = {
 				"Content-Type": "application/json",
 				"X-Hub-Signature-256": f"sha256={signature}",
-				# Keep legacy header for backward compat during migration
-				"X-Webhook-Secret": secret,
+				# HMAC signature is sufficient - raw secret removed for security
 			}
 
 			make_post_request(url, headers=headers, data=payload_json)
@@ -1335,14 +1340,19 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 			sle.item_code = %s
 			AND sle.warehouse = %s
 			AND sle.is_cancelled = 0
-			{f"AND sle.batch_no = '{batch_no}'" if batch_no else ""}
+			{"AND sle.batch_no = %s" if batch_no else ""}
 		GROUP BY 
 			sle.item_code, sle.warehouse, sle.batch_no
 		ORDER BY 
 			sle.item_code, sle.warehouse, batch.creation DESC
 	"""
 	
-	records = frappe.db.sql(query, (item_code, warehouse), as_dict=True)
+	# Build params tuple - batch_no is now a parameter, not interpolated
+	params = (item_code, warehouse)
+	if batch_no:
+		params = (item_code, warehouse, batch_no)
+	
+	records = frappe.db.sql(query, params, as_dict=True)
 	
 	# Bulk fetch barcodes/spp_batch_numbers from Stock Entry Detail for those batches
 	# We also need to handle items where batch_no is NULL but they have a barcode in SED
