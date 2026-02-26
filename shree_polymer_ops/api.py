@@ -212,10 +212,11 @@ class TransactionEngine:
 			return {
 				"status": "success",
 				"log_name": self.log.name,
-				"reference_id": self.reference_id,
+				reference_id": self.reference_id,
 				"results": self.step_results,
 				"impacted_balances": balances,
 				"impacted_bundles": self._fetch_impacted_bundles(),
+				"generated_barcodes": self._get_generated_barcodes(),
 				"sync_error": sync_error,
 				"warnings": self._get_frappe_messages(),
 				"executed_as": frappe.session.user,
@@ -981,6 +982,28 @@ class TransactionEngine:
 			except Exception:
 				continue
 		return bundles
+	
+	def _get_generated_barcodes(self) -> List[Dict[str, Any]]:
+		"""Return generated mix_barcodes from Stock Entry items (for compounds)."""
+		barcodes = []
+		for step_name, result in self.step_results.items():
+			if isinstance(result, dict) and result.get("doctype") == "Stock Entry":
+				ste_name = result.get("name")
+				if ste_name:
+					try:
+						ste = frappe.get_doc("Stock Entry", ste_name)
+						for item in ste.items:
+							if item.get("mix_barcode"):
+								barcodes.append({
+									"item_code": item.item_code,
+									"mix_barcode": item.mix_barcode,
+									"spp_batch_number": item.get("spp_batch_number"),
+									"warehouse": item.t_warehouse,
+									"stock_entry": ste_name
+								})
+					except Exception:
+						continue
+		return barcodes
 	
 	def _make_mapped_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Create a mapped document (e.g., Work Order -> Job Card)."""
