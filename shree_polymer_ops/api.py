@@ -668,6 +668,10 @@ class TransactionEngine:
 		  correct ERPNext batch name using the mix_barcode or spp_batch_number.
 		- This is critical for Master Batches which obtain a new unique batch 
 		  name during their own production that differs from their mix barcode.
+		
+		For Produced items (FG):
+		- If item_group is Compound, generate a unique mix_barcode
+		- This barcode is used for Compound Inspection scanning
 		"""
 		try:
 			for item in doc.items:
@@ -676,6 +680,20 @@ class TransactionEngine:
 				is_consumed = bool(item.get("s_warehouse") and not item.get("t_warehouse"))
 				
 				if is_produced:
+					# Produced items: Check if we need to generate mix_barcode for Compounds
+					item_group = frappe.db.get_value("Item", item.item_code, "item_group")
+					
+					if item_group == "Compound" and not item.get("mix_barcode"):
+						# Generate unique mix_barcode for compound items
+						generated_barcode = self._generate_mix_barcode(item.item_code)
+						item.mix_barcode = generated_barcode
+						item.spp_batch_number = generated_barcode
+						frappe.publish_realtime(
+							event="mix_barcode_generated",
+							message={"item": item.item_code, "barcode": generated_barcode},
+							after_commit=True
+						)
+					
 					# Produced items MUST have self-generated batches in step 3. 
 					# We clear them to avoid v15 SABB conflicts.
 					item.batch_no = None
@@ -728,6 +746,46 @@ class TransactionEngine:
 			"batch_no",
 			order_by="creation desc"
 		)
+
+	def _generate_mix_barcode(self, item_code: str) -> str:
+		"""
+		Generate a unique mix barcode for compound items.
+		Format: C_YYMMDDXXX (e.g., C_260225001)
+		Or legacy format: C_YYMMDXNNN (e.g., C_26B17X14)
+		
+		This is used when a compound is produced - the generated barcode
+		becomes the identifier for the next Compound Inspection step.
+		"""
+		from datetime import datetime
+		from frappe.utils import cint
+		
+		today = datetime.now()
+		year_short = today.strftime("%y")  # 26
+		month_letter = chr(ord('A') + today.month - 1)  # A=Jan, B=Feb...
+		day = today.strftime("%d")  # 25
+		
+		# Get sequence number for today
+		seq_key = f"mix_barcode_{today.strftime('%Y%m%d')}"
+		seq = frappe.cache().get_value(seq_key) or 0
+		seq += 1
+		frappe.cache().set_value(seq_key, seq)
+		
+		# Generate两种格式
+		# Format 1: C_YYMMDDNNN (new)
+		new_format = f"C_{year_short}{today.strftime('%m%d')}{seq:03d}"
+		
+		# Format 2: C_YYMMDXNNN (legacy compatible)  
+		# Month: A=Jan, B=Feb... so 1=A, 2=B...
+		legacy_format = f"C_{year_short}{month_letter}{day}X{seq:03d}"
+		
+		# Check if item is Compound type
+		item_group = frappe.db.get_value("Item", item_code, "item_group")
+		
+		if item_group == "Compound":
+			# Return legacy format for Compounds (to match legacy inspection scanning)
+			return legacy_format
+		
+		return new_format
 
 	def _fix_missing_stock_entry_fields(self, doc):
 		"""
