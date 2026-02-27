@@ -212,7 +212,7 @@ class TransactionEngine:
 			return {
 				"status": "success",
 				"log_name": self.log.name,
-				reference_id": self.reference_id,
+				"reference_id": self.reference_id,
 				"results": self.step_results,
 				"impacted_balances": balances,
 				"impacted_bundles": self._fetch_impacted_bundles(),
