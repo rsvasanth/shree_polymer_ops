@@ -542,7 +542,6 @@ class TransactionEngine:
 					"doc_ref": doc.referenceid
 				})
 			)
-
 		for d in doc.get_all_children():
 			d.docstatus = 0
 			
@@ -790,6 +789,12 @@ class TransactionEngine:
 		"""
 		Ensure mandatory UOM/Conversion fields are set for Stock Entry items.
 		"""
+		# Default missing stock entry details based on Work Order
+		if doc.work_order and not doc.bom_no:
+			doc.bom_no = frappe.db.get_value("Work Order", doc.work_order, "bom_no")
+			if doc.bom_no:
+				doc.from_bom = 1
+				doc.use_multi_level_bom = 1
 		for item in doc.items:
 			if not item.uom or not item.stock_uom:
 				val = frappe.db.get_value("Item", item.item_code, "stock_uom")
