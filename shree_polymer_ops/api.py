@@ -141,28 +141,9 @@ class TransactionEngine:
 				frappe.log_error(f"Failed to initialize transaction log: {str(log_error)}")
 			raise
 
-	def _save_with_retry(self, doc, action="save", max_retries=3):
-		"""Save or insert a document with retries for TimestampMismatchError."""
-		import time
-		for i in range(max_retries):
-			try:
-				if action == "insert":
-					doc.insert(ignore_permissions=True)
-				elif action == "submit":
-					doc.submit()
-				else:
-					doc.save(ignore_permissions=True)
-				return doc
-			except frappe.exceptions.TimestampMismatchError:
-				if i == max_retries - 1:
-					raise
-				time.sleep(0.5)
-				doc.reload()
-			except Exception:
-				raise
-
+		# 3. Business Logic Execution — MUST be outside the log-init try/except
+		# so that a failed step doesn't prevent the log from being visible.
 		try:
-			# 3. Business Logic Execution
 			frappe.db.savepoint('mes_transaction')
 			
 			for step in self.sequence:
@@ -223,7 +204,6 @@ class TransactionEngine:
 			}
 			
 		except Exception as e:
-			# ... rollback logic ...
 			try:
 				frappe.db.rollback(save_point='mes_transaction')
 			except Exception as rollback_err:
@@ -233,7 +213,6 @@ class TransactionEngine:
 			if self.log:
 				self._update_log_failed(str(e))
 			
-			# Attach results and metadata to the exception for process_transaction to catch
 			e.partial_results = self.step_results
 			e.log_name = self.log.name if self.log else None
 			e.reference_id = getattr(self, 'reference_id', None)
@@ -242,8 +221,27 @@ class TransactionEngine:
 			frappe.throw(str(e))
 
 		finally:
-			# Always restore the original session user
 			self._restore_user()
+
+	def _save_with_retry(self, doc, action="save", max_retries=3):
+		"""Save or insert a document with retries for TimestampMismatchError."""
+		import time
+		for i in range(max_retries):
+			try:
+				if action == "insert":
+					doc.insert(ignore_permissions=True)
+				elif action == "submit":
+					doc.submit()
+				else:
+					doc.save(ignore_permissions=True)
+				return doc
+			except frappe.exceptions.TimestampMismatchError:
+				if i == max_retries - 1:
+					raise
+				time.sleep(0.5)
+				doc.reload()
+			except Exception:
+				raise
 
 	def _get_frappe_messages(self):
 		"""Retrieve and clear the Frappe message log."""
