@@ -409,6 +409,7 @@ class TransactionEngine:
 		root_key = parts[0]
 		
 		# Root resolution
+		value = None
 		if root_key in self.step_results:
 			value = self.step_results[root_key]
 		elif root_key in self.context:
@@ -416,13 +417,24 @@ class TransactionEngine:
 		elif root_key == 'context':
 			value = self.context
 		else:
-			frappe.throw(_("Reference not found: {0}").format(root_key))
+			# NEW: Flex search by doctype name if direct step_id match fails
+			# Allows using {{stock_entry.name}} if a previous step created a Stock Entry
+			for res in self.step_results.values():
+				if isinstance(res, dict) and res.get('doctype') and res['doctype'].lower().replace(" ", "_") == root_key.lower():
+					value = res
+					break
+			
+			if value is None:
+				frappe.throw(_("Reference not found: {0}").format(root_key))
 		
-		# Path resolution (e.g., step_1.doc.name)
+		# Path resolution (e.g., step_1.doc.name or stock_entry.name)
 		for part in parts[1:]:
 			if isinstance(value, dict):
 				value = value.get(part)
 			else:
+				# If value is not a dict, try to get an attribute, but if it's None, stop.
+				if value is None:
+					return None
 				value = getattr(value, part, None)
 				
 		return value
