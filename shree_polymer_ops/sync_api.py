@@ -979,125 +979,76 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 
 
 @frappe.whitelist()
-def get_stock_deltas(since_timestamp, warehouse_filters=None):
+def get_stock_deltas(last_event_id=0, warehouse_filters=None):
 	"""
-	Get only stock changes since last sync.
-	More efficient than full snapshot for regular updates.
+	Cursor-based CDC (Change Data Capture) mechanism for stock synchronization.
+	
+	Args:
+		last_event_id: The integer ID/name of the last synced Stock Sync Event
+		warehouse_filters: Optional strict list of allowed warehouses, or None to fetch all.
+	Returns:
+		List of Stock Sync Event records that occurred after the given cursor.
 	"""
-	import time
-	import sys
-	from shree_polymer_ops.shree_polymer_ops.doctype.ops_sync_request_log.ops_sync_request_log import log_sync_request
-	
-	start_time = time.time()
-	
 	try:
-		warehouses = warehouse_filters
-		if not warehouses:
-			warehouses = _get_relevant_warehouses()
-		
-		# Ensure warehouses is a list
-		if isinstance(warehouses, str):
-			warehouses = [warehouses]
-		
-		if not warehouses:
-			# Log empty
-			log_sync_request(
-				request_type="Delta",
-				status="Success",
-				record_count=0,
-				response_time_ms=int((time.time() - start_time) * 1000),
-				sync_mode="delta"
-			)
-			return {
-				"timestamp": now(),
-				"since": since_timestamp,
-				"changes": [],
-				"has_changes": False,
-				"change_count": 0
-			}
-		
-		warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
-		
-		# 1. Find changed entries from Stock Ledger (actual qty movements)
-		sle_query = f"""
-			SELECT DISTINCT item_code, warehouse
-			FROM `tabStock Ledger Entry`
-			WHERE modified >= %s AND warehouse IN ({warehouse_placeholders}) AND is_cancelled = 0
-		"""
-		
-		# 2. Find changed entries from Bin (reserved/projected qty changes)
-		bin_query = f"""
-			SELECT DISTINCT item_code, warehouse
-			FROM `tabBin`
-			WHERE modified >= %s AND warehouse IN ({warehouse_placeholders})
-		"""
-		
-		sle_changes = frappe.db.sql(sle_query, (since_timestamp, *warehouses), as_dict=True)
-		bin_changes = frappe.db.sql(bin_query, (since_timestamp, *warehouses), as_dict=True)
-		
-		affected_pairs = set((e.item_code, e.warehouse) for e in sle_changes + bin_changes)
-		
-		if not affected_pairs:
-			# Log no changes
-			log_sync_request(
-				request_type="Delta",
-				status="Success",
-				record_count=0,
-				response_time_ms=int((time.time() - start_time) * 1000),
-				sync_mode="delta",
-				since_timestamp=since_timestamp
-			)
-			return {
-				"timestamp": now(),
-				"since": since_timestamp,
-				"changes": [],
-				"has_changes": False,
-				"change_count": 0
-			}
-		
-		all_balances = []
-		for item_code, warehouse in affected_pairs:
-			# Use None for batch_no to get all batches for this pair
-			balances = _get_all_batches_balance(item_code, warehouse)
-			if balances:
-				all_balances.extend(balances)
-		
-		# Calculate metrics
-		response_time_ms = int((time.time() - start_time) * 1000)
-		data_size_kb = sys.getsizeof(str(all_balances)) / 1024
-		
-		# Log success
-		log_sync_request(
-			request_type="Delta",
-			status="Success",
-			record_count=len(all_balances),
-			warehouse_count=len(warehouses),
-			response_time_ms=response_time_ms,
-			data_size_kb=round(data_size_kb, 2),
-			sync_mode="delta",
-			since_timestamp=since_timestamp,
-			synced_items=frappe.as_json(all_balances) if all_balances else None
-		)
-		
-		return {
-			"timestamp": str(now()),
-			"since": since_timestamp,
-			"changes": all_balances,
-			"has_changes": len(all_balances) > 0,
-			"change_count": len(all_balances)
-		}
-		
-	except Exception as e:
-		response_time_ms = int((time.time() - start_time) * 1000)
-		log_sync_request(
-			request_type="Delta",
-			status="Failed",
-			response_time_ms=response_time_ms,
-			error_message=str(e),
-			since_timestamp=since_timestamp
-		)
-		frappe.log_error(f"Stock delta sync failed: {str(e)}", "Sync API Error")
-		raise
+		# Enforce input parameters
+		last_event_id = int(last_event_id) if last_event_id else 0
+	except ValueError:
+		last_event_id = 0
+
+	# Ensure warehouse_filters is a list if provided
+	if isinstance(warehouse_filters, str):
+		import json
+		try:
+			warehouse_filters = json.loads(warehouse_filters)
+		except Exception:
+			warehouse_filters = []
+
+	# Build base query
+	conditions = ["name > %s"]
+	params = [last_event_id]
+
+	# Apply warehouse filters if provided and not empty
+	if warehouse_filters and isinstance(warehouse_filters, list):
+		if len(warehouse_filters) == 1:
+			conditions.append("warehouse = %s")
+			params.append(warehouse_filters[0])
+		else:
+			in_placeholders = ", ".join(["%s"] * len(warehouse_filters))
+			conditions.append(f"warehouse IN ({in_placeholders})")
+			params.extend(warehouse_filters)
+
+	# Build the final WHERE clause
+	where_clause = " AND ".join(conditions)
+
+	# Fetch up to 1000 events to prevent timeouts and payload limits
+	query = f"""
+		SELECT 
+			name as event_id,
+			item_code,
+			warehouse,
+			batch_no,
+			mix_barcode as barcode,
+			spp_batch_number as spp_batch_no,
+			available_qty,
+			creation
+		FROM 
+			`tabStock Sync Event`
+		WHERE 
+			{where_clause}
+		ORDER BY 
+			name ASC
+		LIMIT 1000
+	"""
+	
+	records = frappe.db.sql(query, tuple(params), as_dict=True)
+	
+	import datetime
+	# Convert datetime for JSON serialization
+	for record in records:
+		if isinstance(record.creation, (datetime.date, datetime.datetime)):
+			record.creation = str(record.creation)
+			
+	return records
 
 
 
@@ -1575,12 +1526,15 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 			warehouses_requested=", ".join(warehouses[:10]) + ("..." if len(warehouses) > 10 else "")
 		)
 		
+		
+		latest_event_id = frappe.db.get_value("Stock Sync Event", None, "name", order_by="name DESC") or 0
 		return {
 			"timestamp": now(),
-			"warehouse_count": len(warehouses),
-			"record_count": len(all_data),
-			"data": all_data,
-			"sync_mode": "smart combined"
+			"has_changes": len(all_data) > 0,
+			"change_count": len(all_data),
+			"sync_mode": "smart",
+			"latest_event_id": int(latest_event_id),
+			"data": all_data
 		}
 		
 	except Exception as e:
@@ -1796,3 +1750,81 @@ def get_compound_aging_info(compound_ref, stock_id=None, dc_receipt_id=None):
 		"item_aging": float(item_aging),
 		"mixing_datetime": mixing_datetime
 	}
+
+def log_stock_sync_event(doc, method):
+	"""
+	Hook called on after_insert of Stock Ledger Entry.
+	Enqueues a background job to calculate absolute available qty and append to Stock Sync Event log.
+	"""
+	if doc.is_cancelled:
+		return
+
+	# Fast async handover
+	frappe.enqueue(
+		"shree_polymer_ops.sync_api.process_stock_sync_event",
+		queue="short",
+		item_code=doc.item_code,
+		warehouse=doc.warehouse,
+		batch_no=doc.batch_no,
+		now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None
+	)
+
+def process_stock_sync_event(item_code, warehouse, batch_no=None):
+	"""
+	Calculates true absolute balances and emits an event log for the console cache.
+	"""
+	# Calculate actual_qty
+	if batch_no:
+		actual_qty = frappe.db.sql('''
+			SELECT SUM(actual_qty) as actual_qty
+			FROM `tabStock Ledger Entry`
+			WHERE item_code=%s AND warehouse=%s AND batch_no=%s AND is_cancelled=0
+		''', (item_code, warehouse, batch_no))[0][0] or 0.0
+		reserved_qty = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "reserved_qty") or 0.0
+	else:
+		bin_data = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, ["actual_qty", "reserved_qty"], as_dict=True)
+		if bin_data:
+			actual_qty = bin_data.actual_qty or 0.0
+			reserved_qty = bin_data.reserved_qty or 0.0
+		else:
+			actual_qty, reserved_qty = 0.0, 0.0
+
+	available_qty = actual_qty - reserved_qty
+	
+	# Fetch barcodes
+	mix_barcode, spp_batch_number = None, None
+	if batch_no:
+		sed = frappe.db.get_value(
+			"Stock Entry Detail",
+			{"batch_no": batch_no, "docstatus": 1},
+			["mix_barcode", "spp_batch_number"],
+			order_by="creation DESC",
+			as_dict=True
+		)
+		if sed:
+			mix_barcode = sed.mix_barcode
+			spp_batch_number = sed.spp_batch_number
+	else:
+		# For unbatched items, try to find a recent usage in this warehouse
+		sed = frappe.db.get_value(
+			"Stock Entry Detail",
+			{"item_code": item_code, "t_warehouse": warehouse, "docstatus": 1, "batch_no": ["in", [None, ""]]},
+			["mix_barcode", "spp_batch_number"],
+			order_by="creation DESC",
+			as_dict=True
+		)
+		if sed:
+			mix_barcode = sed.mix_barcode
+			spp_batch_number = sed.spp_batch_number
+
+	# Append-only log entry
+	frappe.get_doc({
+		"doctype": "Stock Sync Event",
+		"item_code": item_code,
+		"warehouse": warehouse,
+		"batch_no": batch_no,
+		"mix_barcode": mix_barcode,
+		"spp_batch_number": spp_batch_number,
+		"available_qty": available_qty
+	}).insert(ignore_permissions=True)
+	frappe.db.commit()
