@@ -1819,6 +1819,35 @@ def log_stock_sync_event(doc, method):
 		now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None
 	)
 
+def log_stock_sync_event_on_cancel(doc, method):
+	"""
+	Hook called on_cancel of Stock Entry.
+	When a Stock Entry is cancelled, Frappe marks existing SLE rows as is_cancelled=1
+	(no new inserts), so after_insert on SLE never fires. This handler explicitly
+	queues StockSyncEvents for every affected item/warehouse/batch combination, so
+	the Console cache is updated with the reversed quantities.
+	"""
+	for detail in doc.items:
+		# Target warehouse (where stock was received) — qty will reverse to 0 or lower
+		if detail.t_warehouse:
+			frappe.enqueue(
+				"shree_polymer_ops.sync_api.process_stock_sync_event",
+				queue="short",
+				item_code=detail.item_code,
+				warehouse=detail.t_warehouse,
+				batch_no=detail.batch_no or None,
+			)
+		# Source warehouse (where stock was consumed) — qty will reverse back up
+		if detail.s_warehouse:
+			frappe.enqueue(
+				"shree_polymer_ops.sync_api.process_stock_sync_event",
+				queue="short",
+				item_code=detail.item_code,
+				warehouse=detail.s_warehouse,
+				batch_no=detail.batch_no or None,
+			)
+
+
 def process_stock_sync_event(item_code, warehouse, batch_no=None):
 	"""
 	Calculates true absolute balances and emits an event log for the console cache.

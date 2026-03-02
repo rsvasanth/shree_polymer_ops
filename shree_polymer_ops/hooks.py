@@ -152,7 +152,10 @@ doc_events = {
 	},
 	"Stock Entry": {
 		"on_submit": "shree_polymer_ops.sync_api.trigger_console_sync",
-		"on_cancel": "shree_polymer_ops.sync_api.trigger_console_sync"
+		"on_cancel": [
+			"shree_polymer_ops.sync_api.trigger_console_sync",
+			"shree_polymer_ops.sync_api.log_stock_sync_event_on_cancel"
+		]
 	},
 	"Stock Ledger Entry": {
 		"after_insert": "shree_polymer_ops.sync_api.log_stock_sync_event"
