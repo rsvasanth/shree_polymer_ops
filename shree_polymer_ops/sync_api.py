@@ -762,10 +762,32 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	
 	if isinstance(warehouses, str): warehouses = [warehouses]
 	if isinstance(item_groups, str): item_groups = [item_groups]
-	
+
 	if not warehouses:
 		return {"timestamp": now(), "warehouse_count": 0, "record_count": 0, "data": [], "checksum": ""}
-	
+
+	# Expand any group warehouses to their individual leaf children.
+	# get_relevant_warehouses() may return parent group names (e.g. "Deflashing Vendors - SPP INDIA")
+	# instead of listing 400+ individual children. We expand them here before building the SQL IN clause.
+	if warehouses:
+		wh_placeholders = ", ".join(["%s"] * len(warehouses))
+		group_check = frappe.db.sql(f"""
+			SELECT name FROM `tabWarehouse`
+			WHERE name IN ({wh_placeholders}) AND is_group = 1
+		""", tuple(warehouses), as_dict=True)
+		group_names = {row.name for row in group_check}
+
+		if group_names:
+			# Remove group entries and replace with their leaf children
+			non_group = [w for w in warehouses if w not in group_names]
+			gp_placeholders = ", ".join(["%s"] * len(group_names))
+			children = frappe.db.sql(f"""
+				SELECT name FROM `tabWarehouse`
+				WHERE parent_warehouse IN ({gp_placeholders})
+				  AND is_group = 0 AND disabled = 0
+			""", tuple(group_names), as_dict=True)
+			warehouses = non_group + [c.name for c in children]
+
 	# Check for custom Batch fields
 	batch_meta = frappe.get_meta("Batch")
 	has_spp_batch_no = batch_meta.has_field("spp_batch_no")
@@ -1398,22 +1420,50 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 @frappe.whitelist()
 def get_relevant_warehouses():
 	"""
-	Get list of warehouses relevant for console sync.
-	Filters out disabled warehouses and warehouse groups.
-	
+	Get list of warehouses relevant for console sync, grouped intelligently.
+
+	For large warehouse groups (e.g. Deflashing Vendors with 413 children,
+	Unit3-Bin with 579 children), returns the PARENT group name instead of
+	listing every individual child. This prevents a massive IN (...) clause
+	with 2000+ entries in the snapshot query.
+
+	For small/operational warehouses (U1-Store, U2-Store, etc.), returns them
+	directly as leaf warehouses.
+
 	Returns:
-		List of warehouse names
+		List of warehouse names (mix of group + leaf warehouses)
 	"""
-	warehouses = frappe.get_all(
+	# Any parent with more children than this becomes a group-level entry
+	GROUP_LEVEL_THRESHOLD = 10
+
+	# Step 1: Find all parent groups that have many children
+	large_group_rows = frappe.db.sql("""
+		SELECT parent_warehouse, COUNT(*) as child_count
+		FROM `tabWarehouse`
+		WHERE is_group = 0
+		  AND disabled = 0
+		  AND (parent_warehouse IS NOT NULL AND parent_warehouse != '')
+		GROUP BY parent_warehouse
+		HAVING child_count > %s
+	""", (GROUP_LEVEL_THRESHOLD,), as_dict=True)
+
+	large_group_parents = {row["parent_warehouse"] for row in large_group_rows}
+
+	# Step 2: Get all leaf warehouses NOT belonging to a large group
+	all_leaves = frappe.get_all(
 		"Warehouse",
-		filters={
-			"is_group": 0,
-			"disabled": 0
-		},
-		pluck="name"
+		filters={"is_group": 0, "disabled": 0},
+		fields=["name", "parent_warehouse"],
 	)
-	
-	return warehouses
+
+	individual_warehouses = [
+		w.name for w in all_leaves
+		if w.parent_warehouse not in large_group_parents
+	]
+
+	# Step 3: Combine — individual leaves + large group parent names
+	result = individual_warehouses + list(large_group_parents)
+	return result
 
 
 @frappe.whitelist()
