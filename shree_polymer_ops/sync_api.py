@@ -1809,13 +1809,29 @@ def log_stock_sync_event(doc, method):
 	if doc.is_cancelled:
 		return
 
+	# Try to fetch barcode/batch info directly from the source Stock Entry Detail if applicable
+	mix_barcode, spp_batch_number, batch_no = None, None, doc.batch_no
+	if doc.voucher_type == "Stock Entry" and doc.voucher_detail_no:
+		sed = frappe.db.get_value(
+			"Stock Entry Detail", 
+			doc.voucher_detail_no, 
+			["mix_barcode", "spp_batch_number", "batch_no"], 
+			as_dict=True
+		)
+		if sed:
+			mix_barcode = sed.mix_barcode
+			spp_batch_number = sed.spp_batch_number
+			batch_no = sed.batch_no or batch_no
+
 	# Fast async handover
 	frappe.enqueue(
-		"shree_polymer_ops.sync_api.process_stock_sync_event",
+		"shree_payroll_ops.sync_api.process_stock_sync_event" if False else "shree_polymer_ops.sync_api.process_stock_sync_event",
 		queue="short",
 		item_code=doc.item_code,
 		warehouse=doc.warehouse,
-		batch_no=doc.batch_no,
+		batch_no=batch_no,
+		mix_barcode=mix_barcode,
+		spp_batch_number=spp_batch_number,
 		now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None
 	)
 
@@ -1836,6 +1852,8 @@ def log_stock_sync_event_on_cancel(doc, method):
 				item_code=detail.item_code,
 				warehouse=detail.t_warehouse,
 				batch_no=detail.batch_no or None,
+				mix_barcode=detail.mix_barcode,
+				spp_batch_number=detail.spp_batch_number
 			)
 		# Source warehouse (where stock was consumed) — qty will reverse back up
 		if detail.s_warehouse:
@@ -1845,10 +1863,12 @@ def log_stock_sync_event_on_cancel(doc, method):
 				item_code=detail.item_code,
 				warehouse=detail.s_warehouse,
 				batch_no=detail.batch_no or None,
+				mix_barcode=detail.mix_barcode,
+				spp_batch_number=detail.spp_batch_number
 			)
 
 
-def process_stock_sync_event(item_code, warehouse, batch_no=None):
+def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=None, spp_batch_number=None):
 	"""
 	Calculates true absolute balances and emits an event log for the console cache.
 	"""
@@ -1871,8 +1891,9 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None):
 	available_qty = actual_qty - reserved_qty
 	
 	# Fetch barcodes
-	mix_barcode, spp_batch_number = None, None
-	if batch_no:
+	# If they weren't explicitly provided, attempt to fetch them.
+	# The explicit passing is highly preferred to ensure correctness.
+	if batch_no and (not mix_barcode or not spp_batch_number):
 		sed = frappe.db.get_value(
 			"Stock Entry Detail",
 			{"batch_no": batch_no, "docstatus": 1},
@@ -1881,9 +1902,9 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None):
 			as_dict=True
 		)
 		if sed:
-			mix_barcode = sed.mix_barcode
-			spp_batch_number = sed.spp_batch_number
-	else:
+			mix_barcode = mix_barcode or sed.mix_barcode
+			spp_batch_number = spp_batch_number or sed.spp_batch_number
+	elif not batch_no and (not mix_barcode or not spp_batch_number):
 		# For unbatched items, try to find a recent usage in this warehouse
 		sed = frappe.db.get_value(
 			"Stock Entry Detail",
@@ -1893,8 +1914,8 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None):
 			as_dict=True
 		)
 		if sed:
-			mix_barcode = sed.mix_barcode
-			spp_batch_number = sed.spp_batch_number
+			mix_barcode = mix_barcode or sed.mix_barcode
+			spp_batch_number = spp_batch_number or sed.spp_batch_number
 
 	# Append-only log entry
 	frappe.get_doc({
