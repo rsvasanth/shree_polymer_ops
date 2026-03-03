@@ -1605,6 +1605,43 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 # ═══════════════════════════════════════════════════════════════
 
 @frappe.whitelist()
+def get_batch_for_barcode(barcode, item_code=None):
+	"""
+	Resolve the native ERPNext batch name from a compound mix_barcode / spp_batch_number.
+
+	The Mixing Process submits a Manufacture SE and ERPNext auto-generates the
+	native batch (e.g. C_60103/26/03/02/001). The SPP barcode (e.g. C_26C02X001)
+	is stored in the custom mix_barcode / spp_batch_number fields.
+
+	This is the authoritative lookup for Compound Inspection — reads from
+	SUBMITTED (docstatus=1) Stock Entry Details only.
+
+	Returns: dict with native_batch_no, spp_batch_no, qty, item_code — or {}
+	"""
+	def _query(extra_filter):
+		filters = {"is_finished_item": 1, "docstatus": 1}
+		if item_code:
+			filters["item_code"] = item_code
+		filters.update(extra_filter)
+		return frappe.db.get_value(
+			"Stock Entry Detail", filters,
+			["batch_no", "qty", "item_code", "spp_batch_number"],
+			as_dict=True, order_by="creation desc"
+		)
+
+	row = _query({"mix_barcode": barcode}) or _query({"spp_batch_number": barcode})
+
+	if row:
+		return {
+			"native_batch_no": row.batch_no,
+			"spp_batch_no": row.spp_batch_number or barcode,
+			"qty": row.qty,
+			"item_code": row.item_code,
+		}
+	return {}
+
+
+@frappe.whitelist()
 def find_draft_stock_entry(barcode, item_code=None):
 	"""
 	Find a draft (docstatus=0) Manufacture Stock Entry containing this compound barcode.
