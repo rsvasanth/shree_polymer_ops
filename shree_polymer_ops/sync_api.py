@@ -1625,7 +1625,7 @@ def get_batch_for_barcode(barcode, item_code=None):
 		filters.update(extra_filter)
 		return frappe.db.get_value(
 			"Stock Entry Detail", filters,
-			["batch_no", "qty", "item_code", "spp_batch_number"],
+			["parent", "batch_no", "qty", "item_code", "spp_batch_number"],
 			as_dict=True, order_by="creation desc"
 		)
 
@@ -1633,6 +1633,7 @@ def get_batch_for_barcode(barcode, item_code=None):
 
 	if row:
 		return {
+			"stock_entry": row.parent,          # Stock Entry name (for legacy stock_id)
 			"native_batch_no": row.batch_no,
 			"spp_batch_no": row.spp_batch_number or barcode,
 			"qty": row.qty,
