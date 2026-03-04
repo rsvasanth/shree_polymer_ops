@@ -557,17 +557,72 @@ class TransactionEngine:
 		for d in doc.get_all_children():
 			d.docstatus = 0
 
-		# RESILIENCE: Ensure Quality Inspection has a valid inspected_by
-		# The DocField default was incorrectly set to the literal string "user",
-		# not the __user magic token, causing a LinkValidationError.
-		# We resolve the correct user from the transaction context.
-		if doc.doctype == "Quality Inspection" and not doc.get("inspected_by"):
-			doc.inspected_by = (
-				self.context.get("inspected_by")
-				or self.context.get("run_as")
-				or frappe.session.user
-			)
-			
+		# RESILIENCE: Quality Inspection — auto-enrich from context, following legacy pattern
+		# Reference: shree_polymer_custom_app/doctype/compound_inspection/compound_inspection.py
+		# create_quality_inspection_entry() shows the required field structure.
+		if doc.doctype == "Quality Inspection":
+			qi_data = self.context.get("quality_inspection_data") or {}
+			ci_data = self.context.get("compound_inspection_data") or {}
+
+			# inspected_by — resolved from context (DocField default 'user' was a bad literal)
+			if not doc.get("inspected_by"):
+				doc.inspected_by = (
+					self.context.get("inspected_by")
+					or self.context.get("run_as")
+					or frappe.session.user
+				)
+
+			# reference_type + reference_name — legacy always links QI to the Stock Entry
+			# Try to get the stock entry name from a previous step result
+			if not doc.get("reference_type"):
+				stock_entry_name = None
+				for step_result in self.step_results.values():
+					if isinstance(step_result, dict) and step_result.get("doctype") == "Stock Entry":
+						stock_entry_name = step_result.get("name")
+						break
+				if stock_entry_name:
+					doc.reference_type = "Stock Entry"
+					doc.reference_name = stock_entry_name
+
+			# quality_inspection_template — fetch from Item master (same as legacy)
+			if not doc.get("quality_inspection_template") and doc.get("item_code"):
+				template = frappe.db.get_value(
+					"Item", doc.item_code, "quality_inspection_template"
+				)
+				if template:
+					doc.quality_inspection_template = template
+
+			# batch_no, status, spp_batch_number
+			if not doc.get("batch_no"):
+				doc.batch_no = (
+					qi_data.get("batch_no")
+					or ci_data.get("batch_no")
+					or self.context.get("batch_no")
+				)
+			if not doc.get("status") and qi_data.get("status"):
+				doc.status = qi_data["status"]
+			if not doc.get("spp_batch_number"):
+				doc.spp_batch_number = (
+					ci_data.get("batch_no")
+					or qi_data.get("batch_no")
+					or self.context.get("batch_no")
+				)
+
+			# Auto-populate readings (only if not already set in params)
+			if not doc.get("readings") and qi_data.get("readings"):
+				for rdg in qi_data["readings"]:
+					r1 = str(rdg["reading_1"]) if rdg.get("reading_1") is not None else None
+					doc.append("readings", {
+						"specification": rdg.get("specification"),
+						"numeric":       rdg.get("numeric", 1),
+						"min_value":     rdg.get("min_value"),
+						"max_value":     rdg.get("max_value"),
+						"reading_1":     r1,       # numeric path
+						"reading_value": r1,       # non-numeric path (safety)
+						"status":        rdg.get("status", "Accepted"),
+					})
+
+
 		# Specialized logic for Stock Entry (Batch mapping, etc.)
 		if doc.doctype == "Stock Entry":
 			self._process_stock_entry_pre_save(doc)
