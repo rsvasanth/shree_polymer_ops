@@ -788,15 +788,17 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			""", tuple(group_names), as_dict=True)
 			warehouses = non_group + [c.name for c in children]
 
-	# Check for custom Batch fields
+	# Check for custom Batch fields dynamically for site compatibility
 	batch_meta = frappe.get_meta("Batch")
-	has_spp_batch_no = batch_meta.has_field("spp_batch_no")
-	has_barcode = batch_meta.has_field("barcode")
+	spp_field = "batch.spp_batch_no" if batch_meta.has_field("spp_batch_no") else "NULL"
 	
-	batch_fields = ["batch.name as batch_no", "batch.expiry_date as batch_expiry", "batch.manufacturing_date as batch_manufacturing_date"]
-	if has_spp_batch_no: batch_fields.append("batch.spp_batch_no")
-	if has_barcode: batch_fields.append("batch.barcode")
-	
+	# Select the best available barcode field
+	barcode_field = "NULL"
+	if batch_meta.has_field("barcode"):
+		barcode_field = "batch.barcode"
+	elif batch_meta.has_field("barcode_text"):
+		barcode_field = "batch.barcode_text"
+
 	warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
 	group_placeholders = ", ".join(["%s"] * len(item_groups))
 	
@@ -823,7 +825,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			data.item_group,
 			data.warehouse_type
 		FROM (
-			-- 1. Modern v15 SABB Batches (Directly from Serial and Batch Entry for Speed/Accuracy)
+			-- 1. Modern v15 SABB Batches
 			SELECT 
 				bin.item_code,
 				item.item_name,
@@ -837,8 +839,8 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				sbe.batch_no as batch_no,
 				batch.expiry_date as batch_expiry,
 				batch.manufacturing_date as batch_manufacturing_date,
-				sed.spp_batch_number as spp_batch_no,
-				sed.mix_barcode as barcode,
+				{spp_field} as spp_batch_no,
+				{barcode_field} as barcode,
 				item.stock_uom,
 				item.has_batch_no,
 				item.item_group,
@@ -846,16 +848,15 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			FROM `tabBin` bin
 			INNER JOIN `tabItem` item ON bin.item_code = item.name
 			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.warehouse = bin.warehouse
-			INNER JOIN `tabSerial and Batch Bundle` sabb ON sbe.parent = sabb.name AND sabb.item_code = bin.item_code
-			LEFT JOIN `tabStock Entry Detail` sed ON sabb.voucher_no = sed.parent AND sabb.voucher_detail_no = sed.name
+			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.warehouse = bin.warehouse AND sbe.docstatus = 1
+			INNER JOIN `tabSerial and Batch Bundle` sabb ON sbe.parent = sabb.name AND sabb.item_code = bin.item_code AND sabb.docstatus = 1
 			LEFT JOIN `tabBatch` batch ON sbe.batch_no = batch.name
 			WHERE 
 				bin.warehouse IN ({warehouse_placeholders})
 				AND item.item_group IN ({group_placeholders})
 				AND item.has_batch_no = 1
-				AND sabb.docstatus = 1
 				AND item.disabled = 0
+				AND sbe.qty > 0
 
 			UNION ALL
 
@@ -873,8 +874,8 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				sle.batch_no as batch_no,
 				batch.expiry_date as batch_expiry,
 				batch.manufacturing_date as batch_manufacturing_date,
-				NULL as spp_batch_no,
-				batch.barcode_text as barcode,
+				{spp_field} as spp_batch_no,
+				{barcode_field} as barcode,
 				item.stock_uom,
 				item.has_batch_no,
 				item.item_group,
@@ -883,7 +884,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			INNER JOIN `tabItem` item ON bin.item_code = item.name
 			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
 			INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
-			LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
+			LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name
 			WHERE 
 				bin.warehouse IN ({warehouse_placeholders})
 				AND item.item_group IN ({group_placeholders})
@@ -933,11 +934,14 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			data.item_code, data.warehouse
 	"""
 	
-	params = list(warehouses) + list(item_groups) + list(warehouses) + list(item_groups) + list(warehouses) + list(item_groups)
+	params = []
+	for _ in range(3):
+		params.extend(warehouses)
+		params.extend(item_groups)
+	
 	snapshot = frappe.db.sql(query, tuple(params), as_dict=True)
 	
-	# Bulk fetch barcodes/spp_batch_numbers only for LEGACY batches that didn't have them in batch table
-	# This is a fallback for older data where barcodes were only on Stock Entry Detail
+	# Fallback only for extremely old batches that have neither barcode nor spp_batch_no in tabBatch
 	legacy_batch_nos = [r.batch_no for r in snapshot if r.batch_no and not r.get("barcode")]
 	sed_info_map = {}
 	if legacy_batch_nos:
@@ -957,12 +961,9 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			
 			for row in sed_info:
 				if row.batch_no not in sed_info_map:
-					# Convert datetime to string before storing
-					if isinstance(row.creation, (datetime.date, datetime.datetime)):
-						row.creation = str(row.creation)
 					sed_info_map[row.batch_no] = row
 	
-	# Processing
+	# Final Processing and Cleanup
 	for record in snapshot:
 		# Convert date/datetime to string for JSON serialization
 		for key, value in record.items():
@@ -971,22 +972,13 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				
 		record['available_qty'] = (record.get('actual_qty', 0) or 0) - (record.get('reserved_qty', 0) or 0)
 		
-		# Merge SED info
-		sed_data = sed_info_map.get(record.get('batch_no'))
-		if sed_data:
-			record['sed_barcode'] = sed_data.get('mix_barcode')
-			record['sed_spp_batch_no'] = sed_data.get('spp_batch_number')
-			
-		# Priority barcode: batch.barcode -> sed_barcode
-		if not record.get('barcode') and record.get('sed_barcode'):
-			record['barcode'] = record['sed_barcode']
-			
-		# Priority spp_batch_no: batch.spp_batch_no -> sed_spp_batch_no
-		if not record.get('spp_batch_no') and record.get('sed_spp_batch_no'):
-			record['spp_batch_no'] = record['sed_spp_batch_no']
-            
-		if not has_spp_batch_no and not record.get('spp_batch_no'): record['spp_batch_no'] = None
-		if not has_barcode and not record.get('barcode'): record['barcode'] = None
+		# Merge extremely legacy SED info map if missing from Batch table
+		if not record.get('barcode'):
+			sed_data = sed_info_map.get(record.get('batch_no'))
+			if sed_data:
+				record['barcode'] = sed_data.get('mix_barcode')
+				if not record.get('spp_batch_no'):
+					record['spp_batch_no'] = sed_data.get('spp_batch_number')
 	
 	checksum = hashlib.md5(frappe.as_json(snapshot).encode()).hexdigest()
 	
