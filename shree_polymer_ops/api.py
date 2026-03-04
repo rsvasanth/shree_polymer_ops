@@ -609,7 +609,16 @@ class TransactionEngine:
 				)
 
 			# Auto-populate readings (only if not already set in params)
-			if not doc.get("readings") and qi_data.get("readings"):
+			# IMPORTANT: If the console template resolver failed to expand the
+			# {{quality_inspection_data.readings}} token, it arrives as a literal
+			# string. Detect that and discard it so we fall back to context data.
+			current_readings = doc.get("readings")
+			if isinstance(current_readings, str) and "{{" in current_readings:
+				# Unresolved template token — clear it
+				doc.set("readings", [])
+				current_readings = []
+
+			if not current_readings and qi_data.get("readings"):
 				for rdg in qi_data["readings"]:
 					r1 = str(rdg["reading_1"]) if rdg.get("reading_1") is not None else None
 					doc.append("readings", {
