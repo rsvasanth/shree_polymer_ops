@@ -556,6 +556,17 @@ class TransactionEngine:
 			)
 		for d in doc.get_all_children():
 			d.docstatus = 0
+
+		# RESILIENCE: Ensure Quality Inspection has a valid inspected_by
+		# The DocField default was incorrectly set to the literal string "user",
+		# not the __user magic token, causing a LinkValidationError.
+		# We resolve the correct user from the transaction context.
+		if doc.doctype == "Quality Inspection" and not doc.get("inspected_by"):
+			doc.inspected_by = (
+				self.context.get("inspected_by")
+				or self.context.get("run_as")
+				or frappe.session.user
+			)
 			
 		# Specialized logic for Stock Entry (Batch mapping, etc.)
 		if doc.doctype == "Stock Entry":

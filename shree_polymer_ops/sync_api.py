@@ -801,7 +801,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	group_placeholders = ", ".join(["%s"] * len(item_groups))
 	
 	# INDEXED HYBRID QUERY: Aggregates from both Legacy SLE and v15 SABB tables
-	# Refactored for speed (tabBin driver) and v15 compatibility (SABB join)
+	# Refactored for speed (tabBin driver) and v15 robustness (SBE join)
 	query = f"""
 		SELECT 
 			data.item_code,
@@ -823,42 +823,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			data.item_group,
 			data.warehouse_type
 		FROM (
-			-- 1. Legacy SLE Batches (where batch_no exists in SLE)
-			SELECT 
-				bin.item_code,
-				item.item_name,
-				bin.warehouse,
-				sle.actual_qty as actual_qty,
-				bin.reserved_qty,
-				bin.ordered_qty,
-				bin.planned_qty,
-				bin.projected_qty,
-				item.valuation_rate,
-				batch.name as batch_no,
-				batch.expiry_date as batch_expiry,
-				batch.manufacturing_date as batch_manufacturing_date,
-				NULL as spp_batch_no,
-				batch.barcode_text as barcode,
-				item.stock_uom,
-				item.has_batch_no,
-				item.item_group,
-				ware.warehouse_type
-			FROM `tabBin` bin
-			INNER JOIN `tabItem` item ON bin.item_code = item.name
-			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
-			LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
-			WHERE 
-				bin.warehouse IN ({warehouse_placeholders})
-				AND item.item_group IN ({group_placeholders})
-				AND item.has_batch_no = 1
-				AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
-				AND sle.is_cancelled = 0
-				AND item.disabled = 0
-
-			UNION ALL
-
-			-- 2. Modern v15 SABB Batches (joined via Serial and Batch Bundle + Stock Entry Detail for Barcodes)
+			-- 1. Modern v15 SABB Batches (Directly from Serial and Batch Entry for Speed/Accuracy)
 			SELECT 
 				bin.item_code,
 				item.item_name,
@@ -881,22 +846,56 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			FROM `tabBin` bin
 			INNER JOIN `tabItem` item ON bin.item_code = item.name
 			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
-			INNER JOIN `tabSerial and Batch Bundle` sabb ON sle.serial_and_batch_bundle = sabb.name
-			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sabb.name
+			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.warehouse = bin.warehouse
+			INNER JOIN `tabSerial and Batch Bundle` sabb ON sbe.parent = sabb.name AND sabb.item_code = bin.item_code
 			LEFT JOIN `tabStock Entry Detail` sed ON sabb.voucher_no = sed.parent AND sabb.voucher_detail_no = sed.name
 			LEFT JOIN `tabBatch` batch ON sbe.batch_no = batch.name
 			WHERE 
 				bin.warehouse IN ({warehouse_placeholders})
 				AND item.item_group IN ({group_placeholders})
 				AND item.has_batch_no = 1
-				AND (sle.batch_no IS NULL OR sle.batch_no = '')
+				AND sabb.docstatus = 1
+				AND item.disabled = 0
+
+			UNION ALL
+
+			-- 2. Legacy SLE Batches (only where batch_no exists in SLE and NO bundle is present)
+			SELECT 
+				bin.item_code,
+				item.item_name,
+				bin.warehouse,
+				sle.actual_qty as actual_qty,
+				bin.reserved_qty,
+				bin.ordered_qty,
+				bin.planned_qty,
+				bin.projected_qty,
+				item.valuation_rate,
+				sle.batch_no as batch_no,
+				batch.expiry_date as batch_expiry,
+				batch.manufacturing_date as batch_manufacturing_date,
+				NULL as spp_batch_no,
+				batch.barcode_text as barcode,
+				item.stock_uom,
+				item.has_batch_no,
+				item.item_group,
+				ware.warehouse_type
+			FROM `tabBin` bin
+			INNER JOIN `tabItem` item ON bin.item_code = item.name
+			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
+			INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
+			LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
+			WHERE 
+				bin.warehouse IN ({warehouse_placeholders})
+				AND item.item_group IN ({group_placeholders})
+				AND item.has_batch_no = 1
+				AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
+				AND (sle.serial_and_batch_bundle IS NULL OR sle.serial_and_batch_bundle = '')
 				AND sle.is_cancelled = 0
 				AND item.disabled = 0
 
 			UNION ALL
 
-			-- 3. Non-Batch Items (Direct from Bin for speed)
+			-- 3. Non-Batch Items (Direct from Bin for peak speed)
 			SELECT 
 				bin.item_code,
 				item.item_name,
