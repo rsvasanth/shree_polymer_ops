@@ -637,7 +637,13 @@ class TransactionEngine:
 						"status":        rdg.get("status", "Accepted"),
 					})
 
-
+			# Ensure mandatory `value` field is set on ALL reading rows
+			# Covers both direct-from-params path and enrichment fallback.
+			for row in doc.get("readings") or []:
+				if not row.get("value"):
+					mn = row.get("min_value") or 0
+					mx = row.get("max_value") or 0
+					row.value = f"{mn}-{mx}"
 
 		# Specialized logic for Stock Entry (Batch mapping, etc.)
 		if doc.doctype == "Stock Entry":
