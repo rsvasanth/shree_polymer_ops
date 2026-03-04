@@ -861,7 +861,9 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 
 			UNION ALL
 
-			-- 2. Legacy SLE Batches (only where batch_no exists in SLE and NO bundle is present)
+			-- 2. Legacy SLE Batches (latest SLE row only per item/warehouse/batch to avoid full historical scan)
+			-- Uses a MAX(name) correlated subquery to grab only the single most recent SLE row per combination.
+			-- This prevents O(n-SLE-rows) full-table scans on warehouses with millions of historical entries (e.g. Bin warehouses).
 			SELECT 
 				bin.item_code,
 				item.item_name,
@@ -884,15 +886,20 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			FROM `tabBin` bin
 			INNER JOIN `tabItem` item ON bin.item_code = item.name
 			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			INNER JOIN `tabStock Ledger Entry` sle ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
+			INNER JOIN `tabStock Ledger Entry` sle ON sle.name = (
+				SELECT MAX(s2.name) FROM `tabStock Ledger Entry` s2
+				WHERE s2.item_code = bin.item_code
+				  AND s2.warehouse = bin.warehouse
+				  AND s2.batch_no IS NOT NULL AND s2.batch_no != ''
+				  AND (s2.serial_and_batch_bundle IS NULL OR s2.serial_and_batch_bundle = '')
+				  AND s2.is_cancelled = 0
+			)
 			LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name
 			WHERE 
 				bin.warehouse IN ({warehouse_placeholders})
 				AND item.item_group IN ({group_placeholders})
 				AND item.has_batch_no = 1
 				AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
-				AND (sle.serial_and_batch_bundle IS NULL OR sle.serial_and_batch_bundle = '')
-				AND sle.is_cancelled = 0
 				AND item.disabled = 0
 
 			UNION ALL
