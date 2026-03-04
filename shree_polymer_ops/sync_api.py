@@ -1911,11 +1911,12 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 	"""
 	# Calculate actual_qty
 	if batch_no:
-		actual_qty = frappe.db.sql('''
-			SELECT SUM(actual_qty) as actual_qty
-			FROM `tabStock Ledger Entry`
-			WHERE item_code=%s AND warehouse=%s AND batch_no=%s AND is_cancelled=0
-		''', (item_code, warehouse, batch_no))[0][0] or 0.0
+		from erpnext.stock.get_item_details import get_batch_qty
+		try:
+			qty_data = get_batch_qty(batch_no, warehouse, item_code)
+			actual_qty = qty_data.get("actual_batch_qty", 0.0) if qty_data else 0.0
+		except Exception:
+			actual_qty = 0.0
 		reserved_qty = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "reserved_qty") or 0.0
 	else:
 		bin_data = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, ["actual_qty", "reserved_qty"], as_dict=True)
