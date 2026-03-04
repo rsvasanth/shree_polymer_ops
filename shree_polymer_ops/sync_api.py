@@ -1464,46 +1464,88 @@ def get_relevant_warehouses():
 def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero_stock=True):
 	"""
 	Smart stock sync: Full positive stock snapshot + recent zero-stock barcoded entries.
-	
-	This ensures Console gets ALL positive stock (fixing the 5311 vs 2150 discrepancy),
-	while still including recently consumed barcoded items so operators scan "Out of Stock"
-	instead of "Unknown Barcode".
+	Enhanced with detailed per-stage diagnostics for staging debugging.
 	"""
 	import datetime
 	import time
 	import sys
+	import hashlib
 	from shree_polymer_ops.shree_polymer_ops.doctype.ops_sync_request_log.ops_sync_request_log import log_sync_request
-	
+
 	start_time = time.time()
-	
+
+	def _ts():
+		return round(time.time() - start_time, 2)
+
+	def _ops_log(stage, msg):
+		"""Emit a structured log to frappe.logger for Ops-side diagnostics."""
+		elapsed = _ts()
+		full = f"[OPS_SYNC][+{elapsed}s][{stage}] {msg}"
+		frappe.logger().info(full)
+		print(full)
+
 	try:
 		warehouses = warehouse_filters or get_relevant_warehouses()
 		if isinstance(warehouses, str):
 			warehouses = [warehouses]
-		
-		# 1. Get full snapshot of all positive stock
+
+		_ops_log("START", f"Request for {len(warehouses)} warehouses | include_zero_stock={include_zero_stock}")
+
+		# ── STAGE 1: Full positive stock snapshot ─────────────────────────────
+		t1 = time.time()
+		_ops_log("SNAPSHOT_START", f"Calling get_full_stock_snapshot for {len(warehouses)} warehouses...")
 		full_snapshot_result = get_full_stock_snapshot(warehouse_filters=warehouses)
 		all_data = full_snapshot_result.get("data", [])
-		
+		snap_ms = round((time.time() - t1) * 1000)
+
+		# Per-item-group breakdown for diagnostics
+		by_group = {}
+		for r in all_data:
+			g = r.get("item_group", "unknown")
+			by_group[g] = by_group.get(g, 0) + 1
+		neg_count = sum(1 for r in all_data if (r.get("actual_qty") or 0) < 0)
+
+		_ops_log("SNAPSHOT_DONE",
+			f"Full snapshot: {len(all_data)} records in {snap_ms}ms | "
+			f"Groups: {dict(list(sorted(by_group.items(), key=lambda x: -x[1]))[:5])} | "
+			f"Negative qty rows: {neg_count}"
+		)
+
 		if not include_zero_stock:
+			checksum = hashlib.md5(frappe.as_json(all_data).encode()).hexdigest()
+			response_time_ms = int((time.time() - start_time) * 1000)
+			_ops_log("RESPONSE", f"Returning {len(all_data)} records (positive-only mode) | checksum: {checksum[:8]}... | total: {response_time_ms}ms")
+			log_sync_request(
+				request_type="Smart Snapshot",
+				status="Success",
+				record_count=len(all_data),
+				warehouse_count=len(warehouses),
+				response_time_ms=response_time_ms,
+				data_size_kb=round(sys.getsizeof(str(all_data)) / 1024, 2),
+				sync_mode="positive-only",
+				warehouses_requested=", ".join(warehouses[:10]) + ("..." if len(warehouses) > 10 else "")
+			)
+			latest_event_id = frappe.db.get_value("Stock Sync Event", None, "name", order_by="name DESC") or 0
 			return {
 				"timestamp": now(),
 				"warehouse_count": len(warehouses),
 				"record_count": len(all_data),
 				"data": all_data,
+				"checksum": checksum,
+				"latest_event_id": int(latest_event_id),
 				"sync_mode": "positive stock only"
 			}
 
-		# Track existing batch keys to avoid duplicates
+		# ── STAGE 2: Zero-stock recent barcodes ───────────────────────────────
 		existing_keys = set((r.get("item_code"), r.get("warehouse"), r.get("batch_no")) for r in all_data)
-		
+
 		if not warehouses:
 			return {"timestamp": now(), "record_count": 0, "data": []}
-			
+
 		warehouse_placeholders = ", ".join(["%s"] * len(warehouses))
-		
-		# 2. Get recent barcoded entries from Stock Entry Detail
-		# We ONLY care about ones that aren't already in the positive stock snapshot
+
+		t2 = time.time()
+		_ops_log("ZERO_STOCK_START", f"Querying recent zero-stock barcoded entries (last {since_days} days)...")
 		barcode_query = f"""
 			SELECT DISTINCT
 				SD.mix_barcode as barcode,
@@ -1525,21 +1567,20 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 			  AND SD.creation > DATE_SUB(NOW(), INTERVAL %s DAY)
 			ORDER BY SD.creation DESC
 		"""
-		
+
 		params = list(warehouses) + [since_days]
 		barcode_data = frappe.db.sql(barcode_query, tuple(params), as_dict=True)
-		
-		# 3. Filter and append zero-stock entries
+		zs_query_ms = round((time.time() - t2) * 1000)
+		_ops_log("ZERO_STOCK_QUERY_DONE", f"Zero-stock barcode query: {len(barcode_data)} candidates in {zs_query_ms}ms")
+
+		# ── STAGE 3: Merge ────────────────────────────────────────────────────
 		zero_stock_appended = 0
 		for record in barcode_data:
 			key = (record.item_code, record.warehouse, record.batch_no)
 			if key not in existing_keys:
-				# Convert dates to string
 				for k, v in record.items():
 					if isinstance(v, (datetime.date, datetime.datetime)):
 						record[k] = str(v)
-				
-				# Explicitly set zero stock
 				record['actual_qty'] = 0
 				record['reserved_qty'] = 0
 				record['available_qty'] = 0
@@ -1547,18 +1588,23 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 				record['valuation_rate'] = 0
 				record['batch_expiry'] = None
 				record['batch_manufacturing_date'] = None
-				
 				all_data.append(record)
 				existing_keys.add(key)
 				zero_stock_appended += 1
-		
-		print(f"✅ [Smart Sync] Combined {len(all_data) - zero_stock_appended} positive stock items + {zero_stock_appended} zero-stock recent barcodes.")
-		
-		# Calculate response metrics
+
+		_ops_log("MERGE_DONE", f"Merged: {len(all_data) - zero_stock_appended} positive + {zero_stock_appended} zero-stock = {len(all_data)} total")
+
+		# ── STAGE 4: Response ─────────────────────────────────────────────────
 		response_time_ms = int((time.time() - start_time) * 1000)
 		data_size_kb = sys.getsizeof(str(all_data)) / 1024
-		
-		# Log successful request
+		checksum = hashlib.md5(frappe.as_json(all_data).encode()).hexdigest()
+		latest_event_id = frappe.db.get_value("Stock Sync Event", None, "name", order_by="name DESC") or 0
+
+		_ops_log("RESPONSE",
+			f"✅ Returning {len(all_data)} records | checksum: {checksum[:8]}... | "
+			f"size: {round(data_size_kb, 2)}KB | total: {response_time_ms}ms | event_id: {latest_event_id}"
+		)
+
 		log_sync_request(
 			request_type="Smart Snapshot",
 			status="Success",
@@ -1569,21 +1615,20 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 			sync_mode="smart",
 			warehouses_requested=", ".join(warehouses[:10]) + ("..." if len(warehouses) > 10 else "")
 		)
-		
-		
-		latest_event_id = frappe.db.get_value("Stock Sync Event", None, "name", order_by="name DESC") or 0
+
 		return {
 			"timestamp": now(),
 			"has_changes": len(all_data) > 0,
 			"change_count": len(all_data),
 			"sync_mode": "smart",
 			"latest_event_id": int(latest_event_id),
+			"checksum": checksum,
 			"data": all_data
 		}
-		
+
 	except Exception as e:
-		# Log failed request
 		response_time_ms = int((time.time() - start_time) * 1000)
+		_ops_log("ERROR", f"❌ Failed after {response_time_ms}ms: {str(e)[:200]}")
 		log_sync_request(
 			request_type="Smart Snapshot",
 			status="Failed",
@@ -1592,6 +1637,7 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 		)
 		frappe.log_error(f"Smart stock snapshot failed: {str(e)}", "Sync API Error")
 		raise
+
 
 
 # ═══════════════════════════════════════════════════════════════
