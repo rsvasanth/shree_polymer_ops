@@ -621,15 +621,22 @@ class TransactionEngine:
 			if not current_readings and qi_data.get("readings"):
 				for rdg in qi_data["readings"]:
 					r1 = str(rdg["reading_1"]) if rdg.get("reading_1") is not None else None
+					mn = rdg.get("min_value")
+					mx = rdg.get("max_value")
+					# `value` is a mandatory field on QI Reading — set as "min-max" range string
+					# (same pattern as legacy compound_inspection.create_quality_inspection_entry)
+					range_str = f"{mn or 0}-{mx or 0}"
 					doc.append("readings", {
 						"specification": rdg.get("specification"),
 						"numeric":       rdg.get("numeric", 1),
-						"min_value":     rdg.get("min_value"),
-						"max_value":     rdg.get("max_value"),
-						"reading_1":     r1,       # numeric path
-						"reading_value": r1,       # non-numeric path (safety)
+						"min_value":     mn,
+						"max_value":     mx,
+						"value":         range_str,  # mandatory field
+						"reading_1":     r1,          # numeric path
+						"reading_value": r1,          # non-numeric path (safety)
 						"status":        rdg.get("status", "Accepted"),
 					})
+
 
 
 		# Specialized logic for Stock Entry (Batch mapping, etc.)
