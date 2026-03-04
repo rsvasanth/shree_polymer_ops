@@ -1855,6 +1855,20 @@ def log_stock_sync_event(doc, method):
 			spp_batch_number = sed.spp_batch_number
 			batch_no = sed.batch_no or batch_no
 
+	# v15 SABB fix: if batch_no is still NULL, resolve it from the Serial and Batch Bundle.
+	# In ERPNext v15, SABB items (compound, MB) don't populate SLE.batch_no — the batch is
+	# tracked via the bundle. Without this, the event falls back to Bin totals (not per-batch),
+	# causing wrong/negative available_qty in the Console Stock Cache.
+	if not batch_no and doc.get("serial_and_batch_bundle"):
+		sabb_batch = frappe.db.get_value(
+			"Serial and Batch Bundle Entry",
+			{"parent": doc.serial_and_batch_bundle},
+			"batch_no",
+			order_by="idx ASC"
+		)
+		if sabb_batch:
+			batch_no = sabb_batch
+
 	# Fast async handover
 	frappe.enqueue(
 		"shree_payroll_ops.sync_api.process_stock_sync_event" if False else "shree_polymer_ops.sync_api.process_stock_sync_event",
