@@ -820,6 +820,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			data.batch_manufacturing_date,
 			MAX(data.spp_batch_no) as spp_batch_no,
 			MAX(data.barcode) as barcode,
+			MAX(data.barcode) as mix_barcode,
 			data.stock_uom,
 			data.has_batch_no,
 			data.item_group,
@@ -977,6 +978,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			sed_data = sed_info_map.get(record.get('batch_no'))
 			if sed_data:
 				record['barcode'] = sed_data.get('mix_barcode')
+				record['mix_barcode'] = sed_data.get('mix_barcode')
 				if not record.get('spp_batch_no'):
 					record['spp_batch_no'] = sed_data.get('spp_batch_number')
 	
@@ -1041,6 +1043,7 @@ def get_stock_deltas(last_event_id=0, warehouse_filters=None):
 			warehouse,
 			batch_no,
 			mix_barcode as barcode,
+			mix_barcode,
 			spp_batch_number as spp_batch_no,
 			available_qty,
 			creation
