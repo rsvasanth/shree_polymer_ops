@@ -1979,6 +1979,26 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 			actual_qty = qty_data.get("actual_batch_qty", 0.0) if qty_data else 0.0
 		except Exception:
 			actual_qty = 0.0
+
+		# Sub-fix for ERPNext v15 SABB Items: 
+		# If standard get_batch_qty is 0, it is likely because this batch is managed via 
+		# Serial and Batch Bundle (where SLE.batch_no is NULL). We must query SABB explicitly.
+		if actual_qty == 0.0:
+			sabb_qty = frappe.db.sql("""
+				SELECT SUM(sbe.qty)
+				FROM `tabSerial and Batch Bundle Entry` sbe
+				INNER JOIN `tabSerial and Batch Bundle` sabb ON sbe.parent = sabb.name
+				INNER JOIN `tabStock Ledger Entry` sle ON sle.serial_and_batch_bundle = sabb.name
+				WHERE sbe.batch_no = %s
+				  AND sle.warehouse = %s
+				  AND sle.item_code = %s
+				  AND sle.is_cancelled = 0
+				  AND sabb.docstatus = 1
+			""", (batch_no, warehouse, item_code))
+			
+			if sabb_qty and sabb_qty[0][0]:
+				actual_qty = float(sabb_qty[0][0])
+				
 		reserved_qty = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "reserved_qty") or 0.0
 	else:
 		bin_data = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, ["actual_qty", "reserved_qty"], as_dict=True)
