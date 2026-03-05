@@ -1988,11 +1988,9 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 				SELECT SUM(sbe.qty)
 				FROM `tabSerial and Batch Bundle Entry` sbe
 				INNER JOIN `tabSerial and Batch Bundle` sabb ON sbe.parent = sabb.name
-				INNER JOIN `tabStock Ledger Entry` sle ON sle.serial_and_batch_bundle = sabb.name
 				WHERE sbe.batch_no = %s
-				  AND sle.warehouse = %s
-				  AND sle.item_code = %s
-				  AND sle.is_cancelled = 0
+				  AND sabb.warehouse = %s
+				  AND sabb.item_code = %s
 				  AND sabb.docstatus = 1
 			""", (batch_no, warehouse, item_code))
 			
