@@ -804,34 +804,37 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	
 	# INDEXED HYBRID QUERY: Aggregates from both Legacy SLE and v15 SABB tables
 	# Refactored for speed (tabBin driver) and v15 robustness (SBE join)
+	# ── THE ULTIMATE TRUTH QUERY (Mirroring Batch-Wise Balance History) ──────────
+	# We avoid the tabBin shortcut as it often goes out of sync with v15 bundles.
+	# We instead aggregate directly from the ledger sources.
 	query = f"""
 		SELECT 
 			data.item_code,
 			data.item_name,
 			data.warehouse,
 			SUM(data.actual_qty) as actual_qty,
-			data.reserved_qty,
-			data.ordered_qty,
-			data.planned_qty,
-			data.projected_qty,
-			data.valuation_rate,
+			MAX(data.reserved_qty) as reserved_qty,
+			MAX(data.ordered_qty) as ordered_qty,
+			MAX(data.planned_qty) as planned_qty,
+			MAX(data.projected_qty) as projected_qty,
+			MAX(data.valuation_rate) as valuation_rate,
 			data.batch_no,
-			data.batch_expiry,
-			data.batch_manufacturing_date,
+			MAX(data.batch_expiry) as batch_expiry,
+			MAX(data.batch_manufacturing_date) as batch_manufacturing_date,
 			MAX(data.spp_batch_no) as spp_batch_no,
 			MAX(data.barcode) as barcode,
 			MAX(data.barcode) as mix_barcode,
-			data.stock_uom,
-			data.has_batch_no,
-			data.item_group,
-			data.warehouse_type
+			MAX(data.stock_uom) as stock_uom,
+			MAX(data.has_batch_no) as has_batch_no,
+			MAX(data.item_group) as item_group,
+			MAX(data.warehouse_type) as warehouse_type
 		FROM (
-			-- 1. Modern v15 SABB Batches (Standard v15 optimized join via Bundle)
+			-- A. Modern v15 SABB Entries (Quantities are already signed in DB)
 			SELECT 
-				bin.item_code,
+				sle.item_code,
 				item.item_name,
-				bin.warehouse,
-				SUM(sbe.qty) as actual_qty,
+				sle.warehouse,
+				sbe.qty as actual_qty,
 				bin.reserved_qty,
 				bin.ordered_qty,
 				bin.planned_qty,
@@ -846,31 +849,26 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				item.has_batch_no,
 				item.item_group,
 				ware.warehouse_type
-			FROM `tabBin` bin
-			INNER JOIN `tabItem` item ON bin.item_code = item.name
-			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			-- Optimizing lookup: First find relevant bundles for this item/warehouse (indexed)
-			INNER JOIN `tabSerial and Batch Bundle` sabb ON sabb.item_code = bin.item_code AND sabb.warehouse = bin.warehouse AND sabb.docstatus = 1 AND sabb.is_cancelled = 0
-			-- Then fetch the specific batch entries for those bundles
-			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sabb.name AND sbe.docstatus = 1
+			FROM `tabStock Ledger Entry` sle
+			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sle.serial_and_batch_bundle
+			INNER JOIN `tabItem` item ON sle.item_code = item.name
+			INNER JOIN `tabWarehouse` ware ON sle.warehouse = ware.name
 			LEFT JOIN `tabBatch` batch ON sbe.batch_no = batch.name
+			LEFT JOIN `tabBin` bin ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
 			WHERE 
-				bin.warehouse IN ({warehouse_placeholders})
+				sle.warehouse IN ({warehouse_placeholders})
 				AND item.item_group IN ({group_placeholders})
-				AND item.has_batch_no = 1
-				AND item.disabled = 0
-				AND bin.actual_qty > 0
-			GROUP BY bin.item_code, bin.warehouse, sbe.batch_no
+				AND sle.docstatus = 1 AND sle.is_cancelled = 0
+				AND sle.has_batch_no = 1
+				AND batch.creation >= '2025-04-01'
 
 			UNION ALL
 
-			-- 2. Legacy SLE Batches (latest SLE row only per item/warehouse/batch to avoid full historical scan)
-			-- Uses a MAX(name) correlated subquery to grab only the single most recent SLE row per combination.
-			-- This prevents O(n-SLE-rows) full-table scans on warehouses with millions of historical entries (e.g. Bin warehouses).
+			-- B. Legacy SLE Entries (Direct batch_no on SLE)
 			SELECT 
-				bin.item_code,
+				sle.item_code,
 				item.item_name,
-				bin.warehouse,
+				sle.warehouse,
 				sle.actual_qty as actual_qty,
 				bin.reserved_qty,
 				bin.ordered_qty,
@@ -886,28 +884,22 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				item.has_batch_no,
 				item.item_group,
 				ware.warehouse_type
-			FROM `tabBin` bin
-			INNER JOIN `tabItem` item ON bin.item_code = item.name
-			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			INNER JOIN `tabStock Ledger Entry` sle ON sle.name = (
-				SELECT MAX(s2.name) FROM `tabStock Ledger Entry` s2
-				WHERE s2.item_code = bin.item_code
-				  AND s2.warehouse = bin.warehouse
-				  AND s2.batch_no IS NOT NULL AND s2.batch_no != ''
-				  AND (s2.serial_and_batch_bundle IS NULL OR s2.serial_and_batch_bundle = '')
-				  AND s2.is_cancelled = 0
-			)
+			FROM `tabStock Ledger Entry` sle
+			INNER JOIN `tabItem` item ON sle.item_code = item.name
+			INNER JOIN `tabWarehouse` ware ON sle.warehouse = ware.name
 			LEFT JOIN `tabBatch` batch ON sle.batch_no = batch.name
+			LEFT JOIN `tabBin` bin ON sle.item_code = bin.item_code AND sle.warehouse = bin.warehouse
 			WHERE 
-				bin.warehouse IN ({warehouse_placeholders})
+				sle.warehouse IN ({warehouse_placeholders})
 				AND item.item_group IN ({group_placeholders})
-				AND item.has_batch_no = 1
+				AND sle.docstatus = 1 AND sle.is_cancelled = 0
+				AND (sle.serial_and_batch_bundle IS NULL OR sle.serial_and_batch_bundle = '')
 				AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
-				AND item.disabled = 0
+				AND batch.creation >= '2025-04-01'
 
 			UNION ALL
 
-			-- 3. Non-Batch Items (Direct from Bin for peak speed)
+			-- C. Non-Batch Items (Direct from Bin)
 			SELECT 
 				bin.item_code,
 				item.item_name,
@@ -940,7 +932,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 		GROUP BY 
 			data.item_code, data.warehouse, data.batch_no
 		HAVING 
-			SUM(data.actual_qty) > 0
+			SUM(data.actual_qty) > 0.0001
 		ORDER BY 
 			data.item_code, data.warehouse
 	"""
@@ -1976,29 +1968,42 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 	"""
 	# Calculate actual_qty
 	if batch_no:
+		# Ensure we ignore legacy batches (created before April 1, 2025) to match Stage 1 rules
+		batch_creation = frappe.db.get_value("Batch", batch_no, "creation")
+		if batch_creation and str(batch_creation) < "2025-04-01":
+			return
+
 		from erpnext.stock.get_item_details import get_batch_qty
 		try:
 			qty_data = get_batch_qty(batch_no, warehouse, item_code)
 			actual_qty = qty_data.get("actual_batch_qty", 0.0) if qty_data else 0.0
-		except Exception:
-			actual_qty = 0.0
 
-		# Sub-fix for ERPNext v15 SABB Items: 
-		# If standard get_batch_qty is 0, it is likely because this batch is managed via 
-		# Serial and Batch Bundle (where SLE.batch_no is NULL). We must query SABB explicitly.
-		if actual_qty == 0.0:
-			sabb_qty = frappe.db.sql("""
-				SELECT SUM(sbe.qty)
-				FROM `tabSerial and Batch Bundle Entry` sbe
-				INNER JOIN `tabSerial and Batch Bundle` sabb ON sbe.parent = sabb.name
-				WHERE sbe.batch_no = %s
-				  AND sabb.warehouse = %s
-				  AND sabb.item_code = %s
-				  AND sabb.docstatus = 1
-			""", (batch_no, warehouse, item_code))
-			
-			if sabb_qty and sabb_qty[0][0]:
-				actual_qty = float(sabb_qty[0][0])
+			# ⚠️ get_batch_qty often fails or returns 0 for complex v15 items.
+			# We now ALWAYS use the "Ultimate Truth Query" (Stage 1 logic)
+			# to calculate the exact net balance from the ledger.
+			actual_qty = frappe.db.sql("""
+				SELECT SUM(data.qty) FROM (
+					-- A. Modern v15 SABB Entries (Quantities already signed)
+					SELECT SUM(sbe.qty) as qty 
+					FROM `tabStock Ledger Entry` sle
+					INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sle.serial_and_batch_bundle
+					WHERE sle.item_code = %s AND sle.warehouse = %s AND sbe.batch_no = %s 
+					  AND sle.docstatus = 1 AND sle.is_cancelled = 0 AND sle.has_batch_no = 1
+					  
+					UNION ALL
+					
+					-- B. Legacy SLE Entries
+					SELECT SUM(actual_qty) as qty 
+					FROM `tabStock Ledger Entry` 
+					WHERE item_code = %s AND warehouse = %s AND batch_no = %s 
+					  AND docstatus = 1 AND is_cancelled = 0 
+					  AND (serial_and_batch_bundle IS NULL OR serial_and_batch_bundle = '')
+				) data
+			""", (item_code, warehouse, batch_no, item_code, warehouse, batch_no))[0][0] or 0.0
+
+		except Exception as e:
+			frappe.logger().error(f"[STOCK_SYNC] Error calculating real-time actual_qty for {item_code}/{batch_no}: {str(e)}")
+			actual_qty = 0.0
 				
 		reserved_qty = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "reserved_qty") or 0.0
 	else:
@@ -2012,31 +2017,40 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 	available_qty = actual_qty - reserved_qty
 	
 	# Fetch barcodes
-	# If they weren't explicitly provided, attempt to fetch them.
-	# The explicit passing is highly preferred to ensure correctness.
+	# If they weren't explicitly provided, we MUST enrich them from Stock Entry Details.
+	# CRITICAL: We only want rows that actually HAVE a barcode, sorting by newest first.
 	if batch_no and (not mix_barcode or not spp_batch_number):
-		sed = frappe.db.get_value(
-			"Stock Entry Detail",
-			{"batch_no": batch_no, "docstatus": 1},
-			["mix_barcode", "spp_batch_number"],
-			order_by="creation DESC",
-			as_dict=True
-		)
+		sed = frappe.db.sql("""
+			SELECT mix_barcode, spp_batch_number 
+			FROM `tabStock Entry Detail`
+			WHERE batch_no = %s 
+			  AND docstatus = 1 
+			  AND (mix_barcode IS NOT NULL AND mix_barcode != '')
+			ORDER BY creation DESC 
+			LIMIT 1
+		""", (batch_no,), as_dict=True)
+		
 		if sed:
-			mix_barcode = mix_barcode or sed.mix_barcode
-			spp_batch_number = spp_batch_number or sed.spp_batch_number
+			mix_barcode = mix_barcode or sed[0].get('mix_barcode')
+			spp_batch_number = spp_batch_number or sed[0].get('spp_batch_number')
+			
 	elif not batch_no and (not mix_barcode or not spp_batch_number):
 		# For unbatched items, try to find a recent usage in this warehouse
-		sed = frappe.db.get_value(
-			"Stock Entry Detail",
-			{"item_code": item_code, "t_warehouse": warehouse, "docstatus": 1, "batch_no": ["in", [None, ""]]},
-			["mix_barcode", "spp_batch_number"],
-			order_by="creation DESC",
-			as_dict=True
-		)
+		sed = frappe.db.sql("""
+			SELECT mix_barcode, spp_batch_number 
+			FROM `tabStock Entry Detail`
+			WHERE item_code = %s 
+			  AND (t_warehouse = %s OR s_warehouse = %s)
+			  AND docstatus = 1 
+			  AND (batch_no IS NULL OR batch_no = '')
+			  AND (mix_barcode IS NOT NULL AND mix_barcode != '')
+			ORDER BY creation DESC 
+			LIMIT 1
+		""", (item_code, warehouse, warehouse), as_dict=True)
+		
 		if sed:
-			mix_barcode = mix_barcode or sed.mix_barcode
-			spp_batch_number = spp_batch_number or sed.spp_batch_number
+			mix_barcode = mix_barcode or sed[0].get('mix_barcode')
+			spp_batch_number = spp_batch_number or sed[0].get('spp_batch_number')
 
 	# Append-only log entry
 	frappe.get_doc({
