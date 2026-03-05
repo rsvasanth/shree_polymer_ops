@@ -826,18 +826,18 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			data.item_group,
 			data.warehouse_type
 		FROM (
-			-- 1. Modern v15 SABB Batches (using native pre-aggregated balance table)
+			-- 1. Modern v15 SABB Batches (Standard v15 optimized join via Bundle)
 			SELECT 
 				bin.item_code,
 				item.item_name,
 				bin.warehouse,
-				bsb.qty as actual_qty,
+				SUM(sbe.qty) as actual_qty,
 				bin.reserved_qty,
 				bin.ordered_qty,
 				bin.planned_qty,
 				bin.projected_qty,
 				item.valuation_rate,
-				bsb.batch_no as batch_no,
+				sbe.batch_no as batch_no,
 				batch.expiry_date as batch_expiry,
 				batch.manufacturing_date as batch_manufacturing_date,
 				{spp_field} as spp_batch_no,
@@ -849,15 +849,18 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 			FROM `tabBin` bin
 			INNER JOIN `tabItem` item ON bin.item_code = item.name
 			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			INNER JOIN `tabItem Batch Stock Balance` bsb ON bsb.item_code = bin.item_code AND bsb.warehouse = bin.warehouse 
-			LEFT JOIN `tabBatch` batch ON bsb.batch_no = batch.name
+			-- Optimizing lookup: First find relevant bundles for this item/warehouse (indexed)
+			INNER JOIN `tabSerial and Batch Bundle` sabb ON sabb.item_code = bin.item_code AND sabb.warehouse = bin.warehouse AND sabb.docstatus = 1 AND sabb.is_cancelled = 0
+			-- Then fetch the specific batch entries for those bundles
+			INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sabb.name AND sbe.docstatus = 1
+			LEFT JOIN `tabBatch` batch ON sbe.batch_no = batch.name
 			WHERE 
 				bin.warehouse IN ({warehouse_placeholders})
 				AND item.item_group IN ({group_placeholders})
 				AND item.has_batch_no = 1
 				AND item.disabled = 0
 				AND bin.actual_qty > 0
-				AND bsb.qty > 0
+			GROUP BY bin.item_code, bin.warehouse, sbe.batch_no
 
 			UNION ALL
 
