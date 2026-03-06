@@ -573,13 +573,23 @@ class TransactionEngine:
 				)
 
 			# reference_type + reference_name — legacy always links QI to the Stock Entry
-			# Try to get the stock entry name from a previous step result
+			# Priority 1: Find the original manufacturing SE where this batch was produced
 			if not doc.get("reference_type"):
 				stock_entry_name = None
-				for step_result in self.step_results.values():
-					if isinstance(step_result, dict) and step_result.get("doctype") == "Stock Entry":
-						stock_entry_name = step_result.get("name")
-						break
+				
+				if doc.get("batch_no"):
+					from shree_polymer_ops.shree_polymer_ops.sync_api import get_batch_for_barcode
+					batch_info = get_batch_for_barcode(doc.batch_no, doc.item_code)
+					if batch_info and batch_info.get("stock_entry"):
+						stock_entry_name = batch_info["stock_entry"]
+				
+				# Priority 2: Fallback to any Stock Entry created in previous steps of THIS transaction
+				if not stock_entry_name:
+					for step_result in self.step_results.values():
+						if isinstance(step_result, dict) and step_result.get("doctype") == "Stock Entry":
+							stock_entry_name = step_result.get("name")
+							break
+
 				if stock_entry_name:
 					doc.reference_type = "Stock Entry"
 					doc.reference_name = stock_entry_name
