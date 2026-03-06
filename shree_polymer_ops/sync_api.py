@@ -1890,7 +1890,11 @@ def log_stock_sync_event(doc, method):
 		return
 
 	# Try to fetch barcode/batch info directly from the source Stock Entry Detail if applicable
-	mix_barcode, spp_batch_number, batch_no = None, None, doc.batch_no
+	mix_barcode, spp_batch_number = None, None
+	
+	# Determine initial batch_no from SLE
+	batch_no = doc.batch_no
+
 	if doc.voucher_type == "Stock Entry" and doc.voucher_detail_no:
 		sed = frappe.db.get_value(
 			"Stock Entry Detail", 
@@ -1914,6 +1918,7 @@ def log_stock_sync_event(doc, method):
 			"batch_no",
 			order_by="idx ASC"
 		)
+		print(f"\n[SABB DEBUG] SLE: {doc.name}, Bundle: {doc.serial_and_batch_bundle}, Extracted Batch: {sabb_batch}\n")
 		if sabb_batch:
 			batch_no = sabb_batch
 
@@ -1927,7 +1932,7 @@ def log_stock_sync_event(doc, method):
 		mix_barcode=mix_barcode,
 		spp_batch_number=spp_batch_number,
 		now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None
-	)
+    )
 
 def log_stock_sync_event_on_cancel(doc, method):
 	"""
