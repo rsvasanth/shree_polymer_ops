@@ -1909,7 +1909,7 @@ def log_stock_sync_event(doc, method):
 	# causing wrong/negative available_qty in the Console Stock Cache.
 	if not batch_no and doc.get("serial_and_batch_bundle"):
 		sabb_batch = frappe.db.get_value(
-			"Serial and Batch Bundle Entry",
+			"Serial and Batch Entry",
 			{"parent": doc.serial_and_batch_bundle},
 			"batch_no",
 			order_by="idx ASC"
