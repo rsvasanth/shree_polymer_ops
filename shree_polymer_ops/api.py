@@ -577,9 +577,17 @@ class TransactionEngine:
 			if not doc.get("reference_type"):
 				stock_entry_name = None
 				
-				if doc.get("batch_no"):
+				# Try resolving barcode from context first (best chance of finding the Manufacture SE)
+				# The scan_compound field in compound_inspection_data holds the SPP barcode (C_26C07X1)
+				search_barcode = (
+					doc.get("spp_batch_number") 
+					or ci_data.get("scan_compound") 
+					or doc.get("batch_no")
+				)
+
+				if search_barcode:
 					from shree_polymer_ops.sync_api import get_batch_for_barcode
-					batch_info = get_batch_for_barcode(doc.batch_no, doc.item_code)
+					batch_info = get_batch_for_barcode(search_barcode, doc.item_code)
 					if batch_info and batch_info.get("stock_entry"):
 						stock_entry_name = batch_info["stock_entry"]
 				

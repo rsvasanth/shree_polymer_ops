@@ -1671,7 +1671,11 @@ def get_batch_for_barcode(barcode, item_code=None):
 			as_dict=True, order_by="creation desc"
 		)
 
-	row = _query({"mix_barcode": barcode}) or _query({"spp_batch_number": barcode})
+	row = (
+		_query({"mix_barcode": barcode}) 
+		or _query({"spp_batch_number": barcode})
+		or _query({"batch_no": barcode})
+	)
 
 	if row:
 		return {
@@ -1923,16 +1927,28 @@ def log_stock_sync_event(doc, method):
 			batch_no = sabb_batch
 
 	# Fast async handover
-	frappe.enqueue(
-		"shree_payroll_ops.sync_api.process_stock_sync_event" if False else "shree_polymer_ops.sync_api.process_stock_sync_event",
-		queue="short",
-		item_code=doc.item_code,
-		warehouse=doc.warehouse,
-		batch_no=batch_no,
-		mix_barcode=mix_barcode,
-		spp_batch_number=spp_batch_number,
-		now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None
-    )
+	# In v15, a single SLE might be linked to a bundle containing MULTIPLE batches.
+	# We must ensure each batch gets its own sync event.
+	batches = [batch_no]
+	if not batch_no and doc.get("serial_and_batch_bundle"):
+		batches = frappe.db.get_all(
+			"Serial and Batch Entry",
+			filters={"parent": doc.serial_and_batch_bundle},
+			fields=["batch_no"],
+			pluck="batch_no"
+		)
+	
+	for b in (batches or [None]):
+		frappe.enqueue(
+			"shree_polymer_ops.sync_api.process_stock_sync_event",
+			queue="short",
+			item_code=doc.item_code,
+			warehouse=doc.warehouse,
+			batch_no=b,
+			mix_barcode=mix_barcode,
+			spp_batch_number=spp_batch_number,
+			now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None
+		)
 
 def log_stock_sync_event_on_cancel(doc, method):
 	"""
@@ -1943,28 +1959,47 @@ def log_stock_sync_event_on_cancel(doc, method):
 	the Console cache is updated with the reversed quantities.
 	"""
 	for detail in doc.items:
-		# Target warehouse (where stock was received) — qty will reverse to 0 or lower
-		if detail.t_warehouse:
-			frappe.enqueue(
-				"shree_polymer_ops.sync_api.process_stock_sync_event",
-				queue="short",
-				item_code=detail.item_code,
-				warehouse=detail.t_warehouse,
-				batch_no=detail.batch_no or None,
-				mix_barcode=detail.mix_barcode,
-				spp_batch_number=detail.spp_batch_number
+		# Resolve batches for v15 bundles during cancellation
+		batches = [detail.batch_no]
+		if not detail.batch_no and hasattr(detail, "serial_and_batch_bundle") and detail.serial_and_batch_bundle:
+			batches = frappe.db.get_all(
+				"Serial and Batch Entry",
+				filters={"parent": detail.serial_and_batch_bundle},
+				fields=["batch_no"],
+				pluck="batch_no"
 			)
-		# Source warehouse (where stock was consumed) — qty will reverse back up
-		if detail.s_warehouse:
-			frappe.enqueue(
-				"shree_polymer_ops.sync_api.process_stock_sync_event",
-				queue="short",
-				item_code=detail.item_code,
-				warehouse=detail.s_warehouse,
-				batch_no=detail.batch_no or None,
-				mix_barcode=detail.mix_barcode,
-				spp_batch_number=detail.spp_batch_number
+		elif not detail.batch_no and detail.get("serial_and_batch_bundle"):
+			# Fallback for dict-like access if needed
+			batches = frappe.db.get_all(
+				"Serial and Batch Entry",
+				filters={"parent": detail.get("serial_and_batch_bundle")},
+				fields=["batch_no"],
+				pluck="batch_no"
 			)
+
+		for b in (batches or [None]):
+			# Target warehouse (where stock was received) — qty will reverse to 0 or lower
+			if detail.t_warehouse:
+				frappe.enqueue(
+					"shree_polymer_ops.sync_api.process_stock_sync_event",
+					queue="short",
+					item_code=detail.item_code,
+					warehouse=detail.t_warehouse,
+					batch_no=b,
+					mix_barcode=detail.mix_barcode,
+					spp_batch_number=detail.spp_batch_number
+				)
+			# Source warehouse (where stock was consumed) — qty will reverse back up
+			if detail.s_warehouse:
+				frappe.enqueue(
+					"shree_polymer_ops.sync_api.process_stock_sync_event",
+					queue="short",
+					item_code=detail.item_code,
+					warehouse=detail.s_warehouse,
+					batch_no=b,
+					mix_barcode=detail.mix_barcode,
+					spp_batch_number=detail.spp_batch_number
+				)
 
 
 def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=None, spp_batch_number=None):
