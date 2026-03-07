@@ -578,7 +578,7 @@ class TransactionEngine:
 				stock_entry_name = None
 				
 				if doc.get("batch_no"):
-					from shree_polymer_ops.shree_polymer_ops.sync_api import get_batch_for_barcode
+					from shree_polymer_ops.sync_api import get_batch_for_barcode
 					batch_info = get_batch_for_barcode(doc.batch_no, doc.item_code)
 					if batch_info and batch_info.get("stock_entry"):
 						stock_entry_name = batch_info["stock_entry"]
