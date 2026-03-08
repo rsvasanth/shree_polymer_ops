@@ -1890,9 +1890,6 @@ def log_stock_sync_event(doc, method):
 	Hook called on after_insert of Stock Ledger Entry.
 	Enqueues a background job to calculate absolute available qty and append to Stock Sync Event log.
 	"""
-	if doc.is_cancelled:
-		return
-
 	# Try to fetch barcode/batch info directly from the source Stock Entry Detail if applicable
 	mix_barcode, spp_batch_number = None, None
 	
