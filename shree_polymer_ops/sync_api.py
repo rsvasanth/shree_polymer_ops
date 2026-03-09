@@ -758,7 +758,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	frappe.db.sql("SET SQL_BIG_SELECTS=1")
 	
 	warehouses = warehouse_filters or get_relevant_warehouses()
-	item_groups = item_group_filters or ["Compound", "Master Batch", "Batch", "Finished Product", "Plastisizer", "Rubber", "Carbon", "Chemicals", "Pre-Form", "Chemical"]
+	item_groups = item_group_filters or ["Compound", "Master Batch", "Batch", "Finished Product", "Plastisizer", "Rubber", "Carbon", "Chemicals", "Pre-Form", "Chemical", "Products", "Mat"]
 	
 	if isinstance(warehouses, str): warehouses = [warehouses]
 	if isinstance(item_groups, str): item_groups = [item_groups]
@@ -860,7 +860,6 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				AND item.item_group IN ({group_placeholders})
 				AND sle.docstatus = 1 AND sle.is_cancelled = 0
 				AND sle.has_batch_no = 1
-				AND batch.creation >= '2025-04-01'
 
 			UNION ALL
 
@@ -895,39 +894,6 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				AND sle.docstatus = 1 AND sle.is_cancelled = 0
 				AND (sle.serial_and_batch_bundle IS NULL OR sle.serial_and_batch_bundle = '')
 				AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
-				AND batch.creation >= '2025-04-01'
-
-			UNION ALL
-
-			-- C. Non-Batch Items (Direct from Bin)
-			SELECT 
-				bin.item_code,
-				item.item_name,
-				bin.warehouse,
-				bin.actual_qty as actual_qty,
-				bin.reserved_qty,
-				bin.ordered_qty,
-				bin.planned_qty,
-				bin.projected_qty,
-				item.valuation_rate,
-				NULL as batch_no,
-				NULL as batch_expiry,
-				NULL as batch_manufacturing_date,
-				NULL as spp_batch_no,
-				NULL as barcode,
-				item.stock_uom,
-				item.has_batch_no,
-				item.item_group,
-				ware.warehouse_type
-			FROM `tabBin` bin
-			INNER JOIN `tabItem` item ON bin.item_code = item.name
-			INNER JOIN `tabWarehouse` ware ON bin.warehouse = ware.name
-			WHERE 
-				bin.warehouse IN ({warehouse_placeholders})
-				AND item.item_group IN ({group_placeholders})
-				AND item.has_batch_no = 0
-				AND bin.actual_qty > 0
-				AND item.disabled = 0
 		) data
 		GROUP BY 
 			data.item_code, data.warehouse, data.batch_no
@@ -938,7 +904,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 	"""
 	
 	params = []
-	for _ in range(3):
+	for _ in range(2):
 		params.extend(warehouses)
 		params.extend(item_groups)
 	
@@ -1564,6 +1530,8 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 			INNER JOIN `tabItem` I ON SD.item_code = I.name
 			WHERE SD.mix_barcode IS NOT NULL 
 			  AND SD.mix_barcode != ''
+			  AND SD.batch_no IS NOT NULL
+			  AND SD.batch_no != ''
 			  AND SE.docstatus = 1
 			  AND SD.t_warehouse IN ({warehouse_placeholders})
 			  AND SD.creation > DATE_SUB(NOW(), INTERVAL %s DAY)
@@ -2003,6 +1971,10 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 	"""
 	Calculates true absolute balances and emits an event log for the console cache.
 	"""
+	if not batch_no:
+		# Console app is entirely batch-driven. Skip events without a batch number.
+		return
+
 	# Calculate actual_qty
 	if batch_no:
 		# Ensure we ignore legacy batches (created before April 1, 2025) to match Stage 1 rules
