@@ -19,14 +19,9 @@ import gzip
 import os
 from frappe.utils import now_datetime
 
-RELEVANT_WAREHOUSES = [
-    "U3-Store - SPP INDIA",
-    "U3-WIP - SPP INDIA",
-    "Compound Inspection - SPP INDIA",
-    "Deflashing - SPP INDIA",
-]
+from shree_polymer_ops.sync_api import get_relevant_warehouses
 
-RELEVANT_ITEM_GROUPS = [
+DEFAULT_ITEM_GROUPS = [
     "Compound", "Master Batch", "Batch", "Finished Product",
     "Plastisizer", "Rubber", "Carbon", "Chemicals",
     "Pre-Form", "Chemical", "Products", "Mat",
@@ -57,7 +52,32 @@ def generate_web_snapshot():
     frappe.response["content_type"] = "application/gzip"
 
 
+@frappe.whitelist()
+def get_snapshot_info():
+    """
+    Returns metadata about what the snapshot would contain (record counts, size estimate).
+    Used by the Frappe page to show a preview before the user downloads.
+    Does NOT stream the file — just queries counts.
+    """
+    import sys
+
+    ts = now_datetime().strftime("%Y%m%d_%H%M%S")
+    snapshot = _build_snapshot(ts)
+
+    # Estimate compressed size
+    payload_bytes = json.dumps(snapshot, default=str).encode("utf-8")
+    compressed = gzip.compress(payload_bytes)
+    size_kb = round(len(compressed) / 1024, 1)
+
+    return {
+        "meta": snapshot["meta"],
+        "size_kb": size_kb,
+        "filename": f"console_snapshot_{ts}.json.gz",
+    }
+
+
 def run(output_path=None):
+
     """
     bench execute entry point — writes to a local file.
 
@@ -99,14 +119,39 @@ def run(output_path=None):
 def _build_snapshot(ts=None):
     ts = ts or now_datetime().strftime("%Y%m%d_%H%M%S")
 
-    if not RELEVANT_WAREHOUSES or not RELEVANT_ITEM_GROUPS:
+    # Step 1: Discover and expand warehouses (same as sync_api.get_full_stock_snapshot)
+    warehouses = get_relevant_warehouses()
+    item_groups = DEFAULT_ITEM_GROUPS
+
+    if not warehouses:
         return {"meta": {"record_count": 0}, "batch_records": [], "bin_records": []}
 
-    wh_ph = ", ".join(["%s"] * len(RELEVANT_WAREHOUSES))
-    ig_ph = ", ".join(["%s"] * len(RELEVANT_ITEM_GROUPS))
-    params = tuple(RELEVANT_WAREHOUSES + RELEVANT_ITEM_GROUPS)
+    # Expand group warehouses to leaf children
+    wh_placeholders = ", ".join(["%s"] * len(warehouses))
+    group_check = frappe.db.sql(f"""
+        SELECT name FROM `tabWarehouse`
+        WHERE name IN ({wh_placeholders}) AND is_group = 1
+    """, tuple(warehouses), as_dict=True)
+    group_names = {row.name for row in group_check}
 
-    # 1. Batch-level balances from SLE
+    if group_names:
+        non_group = [w for w in warehouses if w not in group_names]
+        gp_placeholders = ", ".join(["%s"] * len(group_names))
+        children = frappe.db.sql(f"""
+            SELECT name FROM `tabWarehouse`
+            WHERE parent_warehouse IN ({gp_placeholders})
+              AND is_group = 0 AND disabled = 0
+        """, tuple(group_names), as_dict=True)
+        warehouses = non_group + [c.name for c in children]
+
+    if not warehouses:
+         return {"meta": {"record_count": 0}, "batch_records": [], "bin_records": []}
+
+    wh_ph = ", ".join(["%s"] * len(warehouses))
+    ig_ph = ", ".join(["%s"] * len(item_groups))
+    params = tuple(warehouses + item_groups)
+
+    # 2. Batch-level balances from SLE
     batch_records = frappe.db.sql(f"""
         SELECT
             sle.item_code,
@@ -128,7 +173,7 @@ def _build_snapshot(ts=None):
         ORDER BY sle.item_code, sle.warehouse
     """, params, as_dict=True)
 
-    # 2. SPP / barcode enrichment from Batch master
+    # 3. SPP / barcode enrichment from Batch master
     batch_meta = frappe.get_meta("Batch")
     has_spp = batch_meta.has_field("spp_batch_no")
     has_bar = batch_meta.has_field("barcode")
@@ -146,7 +191,7 @@ def _build_snapshot(ts=None):
             for r in rows:
                 batch_map[r.name] = r
 
-    # 3. Mix barcode from Stock Entry Detail
+    # 4. Mix barcode from Stock Entry Detail
     sed_meta = frappe.get_meta("Stock Entry Detail")
     has_mix = sed_meta.has_field("mix_barcode")
     has_spp_num = sed_meta.has_field("spp_batch_number")
@@ -170,7 +215,7 @@ def _build_snapshot(ts=None):
                     mix_map[r.batch_no] = r
                     seen.add(r.batch_no)
 
-    # 4. Assemble
+    # 5. Assemble
     final = []
     for r in batch_records:
         b = batch_map.get(r.batch_no, {})
@@ -189,7 +234,7 @@ def _build_snapshot(ts=None):
             "available_qty": float(r.available_qty or 0),
         })
 
-    # 5. Bin summary (no-batch items)
+    # 6. Bin summary (no-batch items)
     bin_records = frappe.db.sql(f"""
         SELECT bin.item_code, bin.warehouse,
                bin.actual_qty, bin.reserved_qty, bin.projected_qty, bin.valuation_rate,
@@ -209,7 +254,7 @@ def _build_snapshot(ts=None):
             "site":           frappe.local.site,
             "record_count":   len(final),
             "bin_count":      len(bin_records),
-            "schema_version": "1.1",
+            "schema_version": "1.2",
         },
         "batch_records": final,
         "bin_records": [
@@ -217,3 +262,4 @@ def _build_snapshot(ts=None):
             for r in bin_records
         ],
     }
+
