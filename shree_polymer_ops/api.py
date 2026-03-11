@@ -701,6 +701,11 @@ class TransactionEngine:
 			if doc.doctype == "Stock Entry":
 				doc.reload() # Get bundles created during insert
 			self._clear_legacy_stock_fields(doc)
+			# CRITICAL: commit the DB-level field clears so that ERPNext's on_submit
+			# validate_serial_nos_and_batches_with_bundle() reads clean rows (no batch_no + SABB conflict)
+			if doc.doctype == "Stock Entry":
+				frappe.db.commit()
+				doc.reload()  # Reload so in-memory doc matches DB state
 			self._save_with_retry(doc, action="submit")
 			
 			# Re-track after submit to catch any batch numbers generated during submission
@@ -933,30 +938,55 @@ class TransactionEngine:
 				item.conversion_factor = 1.0
 
 	def _clear_legacy_stock_fields(self, doc):
-		"""Helper to clear batch_no/serial_no if SABB is already linked."""
-		# In ERPNext v15, providing both batch_no and serial_and_batch_bundle 
-		# triggers a ValidationError "has already created. Please remove..."
+		"""Helper to clear batch_no/serial_no if SABB is already linked.
+
+		ERPNext v15: providing both batch_no and serial_and_batch_bundle triggers
+		"SABB already created" ValidationError.  We must clear batch_no at both
+		the in-memory level AND the DB level before submit().
+
+		Covers three cases:
+		1. item.serial_and_batch_bundle is already set in-memory (post-reload).
+		2. A SABB exists in DB for this item row (not yet reloaded into memory).
+		3. Produced items (t_warehouse only) must never have a pre-assigned batch_no.
+		"""
 		if doc.doctype in ["Stock Entry", "Purchase Receipt", "Delivery Note"]:
 			for item in doc.items:
-				# 1. ERPNext v15 Aggressive Clear: If bundle is linked
+				needs_clear = False
+
+				# 1. In-memory: bundle already linked
 				if item.get("serial_and_batch_bundle"):
+					needs_clear = True
+
+				# 2. DB lookup: bundle was created during insert but not yet in memory
+				#    This is the common case for Material Transfer rows on v15 sites.
+				if not needs_clear and item.name and item.get("batch_no"):
+					sabb_exists = frappe.db.exists(
+						"Serial and Batch Bundle",
+						{"voucher_no": doc.name, "item_code": item.item_code}
+					)
+					if sabb_exists:
+						needs_clear = True
+
+				# 3. Produced items must never carry a pre-assigned batch_no
+				if item.get("t_warehouse") and not item.get("s_warehouse"):
+					needs_clear = True
+
+				if needs_clear:
 					item.batch_no = None
 					item.serial_no = None
 					item.use_serial_batch_fields = 0
-				
-				# 2. Project Clear: Produced items MUST NOT have batch_no pre-assigned
-				# A produced item has a Target Warehouse but no Source Warehouse
-				if item.get("t_warehouse") and not item.get("s_warehouse"):
-					item.batch_no = None
-					item.use_serial_batch_fields = 0
 
-				# Persist to database immediately if we are in a save/submit cycle
-				if item.name and (not item.batch_no or not item.use_serial_batch_fields):
-					item.db_set({
-						'batch_no': item.batch_no,
-						'serial_no': item.serial_no,
-						'use_serial_batch_fields': item.use_serial_batch_fields
-					}, update_modified=False)
+					# Persist to DB immediately so subsequent submit() reads clean rows
+					if item.name:
+						frappe.db.set_value(
+							"Stock Entry Detail", item.name,
+							{
+								"batch_no": None,
+								"serial_no": None,
+								"use_serial_batch_fields": 0
+							},
+							update_modified=False
+						)
 	
 	def _submit_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Submit an existing document."""
