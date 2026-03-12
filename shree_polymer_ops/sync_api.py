@@ -129,7 +129,8 @@ def trigger_console_sync(doc, method=None):
 		doctype=doc.doctype,
 		docname=doc.name,
 		sync_event=method,
-		now=frappe.flags.in_test
+		now=frappe.flags.in_test,
+		enqueue_after_commit=True
 	)
 
 
@@ -1912,7 +1913,8 @@ def log_stock_sync_event(doc, method):
 			batch_no=b,
 			mix_barcode=mix_barcode,
 			spp_batch_number=spp_batch_number,
-			now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None
+			now=frappe.flags.in_test or frappe.session.user == "Administrator" or getattr(frappe.local, 'request', None) is None,
+			enqueue_after_commit=True
 		)
 
 def log_stock_sync_event_on_cancel(doc, method):
@@ -1952,7 +1954,8 @@ def log_stock_sync_event_on_cancel(doc, method):
 					warehouse=detail.t_warehouse,
 					batch_no=b,
 					mix_barcode=detail.mix_barcode,
-					spp_batch_number=detail.spp_batch_number
+					spp_batch_number=detail.spp_batch_number,
+					enqueue_after_commit=True
 				)
 			# Source warehouse (where stock was consumed) — qty will reverse back up
 			if detail.s_warehouse:
@@ -1963,7 +1966,8 @@ def log_stock_sync_event_on_cancel(doc, method):
 					warehouse=detail.s_warehouse,
 					batch_no=b,
 					mix_barcode=detail.mix_barcode,
-					spp_batch_number=detail.spp_batch_number
+					spp_batch_number=detail.spp_batch_number,
+					enqueue_after_commit=True
 				)
 
 
