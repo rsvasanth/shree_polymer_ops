@@ -149,29 +149,64 @@ def _build_snapshot(ts=None):
 
     wh_ph = ", ".join(["%s"] * len(warehouses))
     ig_ph = ", ".join(["%s"] * len(item_groups))
-    params = tuple(warehouses + item_groups)
+    wh_list = list(warehouses)
+    ig_list = list(item_groups)
+    hybrid_params = tuple(wh_list + ig_list + wh_list + ig_list)
+    single_params = tuple(wh_list + ig_list)
 
-    # 2. Batch-level balances from SLE
-    batch_records = frappe.db.sql(f"""
-        SELECT
-            sle.item_code,
-            sle.warehouse,
-            sle.batch_no,
-            SUM(sle.actual_qty) AS available_qty,
-            i.item_name,
-            i.item_group,
-            i.stock_uom
-        FROM `tabStock Ledger Entry` sle
-        INNER JOIN `tabItem` i ON i.name = sle.item_code
-        WHERE sle.warehouse IN ({wh_ph})
-          AND i.item_group IN ({ig_ph})
-          AND i.disabled = 0
-          AND sle.is_cancelled = 0
-          AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
-        GROUP BY sle.item_code, sle.warehouse, sle.batch_no
-        HAVING SUM(sle.actual_qty) != 0
-        ORDER BY sle.item_code, sle.warehouse
-    """, params, as_dict=True)
+    # 2. Hybrid Batch-level balances (Aggregates from both Legacy SLE and v15 SABB tables)
+    query = f"""
+        SELECT 
+            data.item_code,
+            data.warehouse,
+            data.batch_no,
+            SUM(data.actual_qty) AS available_qty,
+            data.item_name,
+            data.item_group,
+            data.stock_uom
+        FROM (
+            -- A. Modern v15 SABB Entries
+            SELECT 
+                sle.item_code,
+                sle.warehouse,
+                sbe.batch_no,
+                sbe.qty as actual_qty,
+                i.item_name,
+                i.item_group,
+                i.stock_uom
+            FROM `tabStock Ledger Entry` sle
+            INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sle.serial_and_batch_bundle
+            INNER JOIN `tabItem` i ON i.name = sle.item_code
+            WHERE sle.warehouse IN ({wh_ph})
+              AND i.item_group IN ({ig_ph})
+              AND i.disabled = 0
+              AND sle.docstatus = 1 AND sle.is_cancelled = 0
+              AND sle.has_batch_no = 1
+
+            UNION ALL
+
+            -- B. Legacy SLE Entries
+            SELECT 
+                sle.item_code,
+                sle.warehouse,
+                sle.batch_no,
+                sle.actual_qty as actual_qty,
+                i.item_name,
+                i.item_group,
+                i.stock_uom
+            FROM `tabStock Ledger Entry` sle
+            INNER JOIN `tabItem` i ON i.name = sle.item_code
+            WHERE sle.warehouse IN ({wh_ph})
+              AND i.item_group IN ({ig_ph})
+              AND i.disabled = 0
+              AND sle.docstatus = 1 AND sle.is_cancelled = 0
+              AND sle.batch_no IS NOT NULL AND sle.batch_no != ''
+        ) data
+        GROUP BY data.item_code, data.warehouse, data.batch_no
+        HAVING SUM(data.actual_qty) != 0
+        ORDER BY data.item_code, data.warehouse
+    """
+    batch_records = frappe.db.sql(query, hybrid_params, as_dict=True)
 
     # 3. SPP / barcode enrichment from Batch master
     batch_meta = frappe.get_meta("Batch")
@@ -246,7 +281,7 @@ def _build_snapshot(ts=None):
           AND i.disabled = 0
           AND bin.actual_qty != 0
         ORDER BY bin.item_code, bin.warehouse
-    """, params, as_dict=True)
+    """, single_params, as_dict=True)
 
     return {
         "meta": {
