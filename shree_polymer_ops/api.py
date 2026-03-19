@@ -1240,3 +1240,7 @@ def retry_transaction(log_name):
 	log.save(ignore_permissions=True)
 	
 	return engine.execute()
+
+def remove_spl_characters(string):
+	char = ''.join(e for e in string if e.isalnum())
+	return char

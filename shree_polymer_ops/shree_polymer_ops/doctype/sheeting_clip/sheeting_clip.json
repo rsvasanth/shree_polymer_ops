@@ -1,0 +1,66 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "autoname": "field:clip_name",
+ "creation": "2022-10-19 19:39:21.880348",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "clip_name",
+  "barcode_text",
+  "barcode",
+  "barcode_img"
+ ],
+ "fields": [
+  {
+   "fieldname": "clip_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Clip Name",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "barcode_text",
+   "fieldtype": "Data",
+   "label": "Barcode Text"
+  },
+  {
+   "fieldname": "barcode",
+   "fieldtype": "Attach Image",
+   "hidden": 1,
+   "label": "Barcode"
+  },
+  {
+   "fieldname": "barcode_img",
+   "fieldtype": "Image",
+   "label": "Barcode",
+   "options": "barcode"
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2022-12-03 17:49:33.948331",
+ "modified_by": "Administrator",
+ "module": "Shree Polymer Ops",
+ "name": "Sheeting Clip",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "quick_entry": 1,
+ "sort_field": "modified",
+ "sort_order": "DESC"
+}

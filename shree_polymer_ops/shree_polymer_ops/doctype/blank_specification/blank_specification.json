@@ -1,0 +1,128 @@
+{
+    "actions": [],
+    "allow_rename": 1,
+    "creation": "2023-08-08 17:14:42.522191",
+    "doctype": "DocType",
+    "editable_grid": 1,
+    "engine": "InnoDB",
+    "field_order": [
+        "blank_type",
+        "blank_width_mm",
+        "column_break_ajkd3",
+        "blank_thickness_mm",
+        "column_break_m59hn",
+        "blank_length_mm",
+        "section_break_jabm1",
+        "no_of_piece",
+        "wtpiece_min_gms",
+        "wtlift_min_gms",
+        "column_break_hmdcm",
+        "wtpiece_max_gms",
+        "wtlift_max_gms",
+        "column_break_po2en",
+        "wtpiece_avg_gms",
+        "wtlift_avg_gms"
+    ],
+    "fields": [
+        {
+            "fieldname": "blank_type",
+            "fieldtype": "Data",
+            "in_list_view": 1,
+            "label": "Blank Type"
+        },
+        {
+            "fieldname": "blank_width_mm",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "Blank Width (mm)"
+        },
+        {
+            "fieldname": "wtpiece_min_gms",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "Wt/Piece (Min) (Gms)"
+        },
+        {
+            "fieldname": "wtlift_min_gms",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "Wt/lift (Min) (Gms)",
+            "read_only": 1
+        },
+        {
+            "fieldname": "column_break_hmdcm",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "blank_length_mm",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "Blank Length (mm)"
+        },
+        {
+            "fieldname": "blank_thickness_mm",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "Blank Thickness (mm)"
+        },
+        {
+            "fieldname": "wtpiece_max_gms",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "Wt/Piece (Max) (Gms)"
+        },
+        {
+            "fieldname": "wtlift_max_gms",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "Wt/lift (Max) (Gms)",
+            "read_only": 1
+        },
+        {
+            "fieldname": "wtpiece_avg_gms",
+            "fieldtype": "Float",
+            "label": "Wt/Piece (Avg) (Gms)",
+            "read_only": 1
+        },
+        {
+            "fieldname": "wtlift_avg_gms",
+            "fieldtype": "Float",
+            "label": "Wt/Lift (Avg) (Gms)",
+            "read_only": 1
+        },
+        {
+            "fieldname": "column_break_po2en",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "column_break_ajkd3",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "column_break_m59hn",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "section_break_jabm1",
+            "fieldtype": "Section Break"
+        },
+        {
+            "fieldname": "no_of_piece",
+            "fieldtype": "Float",
+            "in_list_view": 1,
+            "label": "No of Piece"
+        }
+    ],
+    "index_web_pages_for_search": 1,
+    "istable": 1,
+    "links": [],
+    "modified": "2023-08-08 18:26:23.430444",
+    "modified_by": "Administrator",
+    "module": "Shree Polymer Ops",
+    "name": "Blank Specification",
+    "owner": "Administrator",
+    "permissions": [],
+    "sort_field": "modified",
+    "sort_order": "DESC",
+    "states": []
+}
