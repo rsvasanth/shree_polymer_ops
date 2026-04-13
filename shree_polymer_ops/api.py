@@ -1391,3 +1391,215 @@ def get_available_sheeting_clips():
 	except Exception as e:
 		frappe.log_error(title="get_available_sheeting_clips error", message=frappe.get_traceback())
 		return {"status": "Failed", "message": str(e)}
+
+@frappe.whitelist()
+def validate_clip_for_release(barcode):
+	"""
+	Validates a clip barcode for release.
+	Returns current material mapping if occupied.
+	"""
+	try:
+		# 1. Resolve Clip Name from Barcode
+		clip_name = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
+		if not clip_name:
+			# Fallback to direct name lookup
+			if frappe.db.exists("Sheeting Clip", barcode):
+				clip_name = barcode
+			else:
+				return {"status": "Failed", "message": _("Invalid Clip Barcode: {0}").format(barcode)}
+		
+		# 2. Check for active mapping
+		mapping = frappe.get_all("Item Clip Mapping", 
+			filters={"sheeting_clip": clip_name, "is_retired": 0},
+			fields=["name", "compound", "spp_batch_number", "qty"],
+			limit=1
+		)
+		
+		if not mapping:
+			return {"status": "Failed", "message": _("Clip {0} is already available.").format(clip_name)}
+		
+		return {
+			"status": "Success",
+			"clip_name": clip_name,
+			"material": mapping[0]
+		}
+	except Exception as e:
+		frappe.log_error(title="validate_clip_for_release error", message=frappe.get_traceback())
+		return {"status": "Failed", "message": str(e)}
+
+@frappe.whitelist()
+def bulk_release_clips(barcodes=None):
+	"""
+	Retires multiple clip mappings at once.
+	barcodes: List of barcode strings or JSON string of list.
+	"""
+	if not barcodes:
+		frappe.throw(_("No barcodes provided"))
+	
+	if isinstance(barcodes, str):
+		barcodes = json.loads(barcodes)
+		
+	impacted_clips = []
+	try:
+		for barcode in barcodes:
+			# Get clip name
+			clip_name = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
+			if not clip_name and frappe.db.exists("Sheeting Clip", barcode):
+				clip_name = barcode
+				
+			if clip_name:
+				# Retire all active mappings for this clip
+				frappe.db.sql(""" 
+					UPDATE `tabItem Clip Mapping` 
+					SET is_retired = 1 
+					WHERE sheeting_clip = %s AND is_retired = 0 
+				""", (clip_name,))
+				impacted_clips.append(clip_name)
+		
+		frappe.db.commit()
+		return {
+			"status": "Success",
+			"impacted_clips": impacted_clips,
+			"message": _("Successfully released {0} clips.").format(len(impacted_clips))
+		}
+	except Exception as e:
+		frappe.db.rollback()
+		frappe.log_error(title="bulk_release_clips error", message=frappe.get_traceback())
+		return {"status": "Failed", "message": str(e)}
+
+@frappe.whitelist()
+def validate_cut_bit_clip(barcode):
+	"""
+	Validates a clip barcode for Cut Bit Transfer.
+	Ensures it is occupied and has corresponding stock in Sheeting Warehouse.
+	"""
+	try:
+		# 1. Resolve Clip mapping
+		clip_name = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
+		if not clip_name and frappe.db.exists("Sheeting Clip", barcode):
+			clip_name = barcode
+			
+		if not clip_name:
+			return {"status": "Failed", "message": _("Invalid Clip Barcode.")}
+			
+		mapping = frappe.get_all("Item Clip Mapping", 
+			filters={"sheeting_clip": clip_name, "is_retired": 0},
+			fields=["name", "compound", "spp_batch_number", "qty"],
+			limit=1
+		)
+		
+		if not mapping:
+			return {"status": "Failed", "message": _("Clip {0} is not occupied.").format(clip_name)}
+		
+		mapping = mapping[0]
+		
+		# 2. Check actual stock in Sheeting Warehouse
+		# We need the native Batch No from the Mix Barcode (spp_batch_number)
+		from shree_polymer_ops.sync_api import get_batch_for_barcode
+		batch_info = get_batch_for_barcode(mapping.spp_batch_number, mapping.compound)
+		
+		if not batch_info or not batch_info.get("name"):
+			return {"status": "Failed", "message": _("Could not find native ERPNext batch for {0}").format(mapping.spp_batch_number)}
+			
+		# Check qty in Sheeting Warehouse
+		SHEETING_WH = "Sheeting - SPP"
+		actual_qty = frappe.db.get_value("Stock Ledger Entry", 
+			{"item_code": mapping.compound, "batch_no": batch_info["name"], "warehouse": SHEETING_WH},
+			"SUM(actual_qty)"
+		) or 0
+		
+		return {
+			"status": "Success",
+			"clip_name": clip_name,
+			"mapping_name": mapping.name,
+			"item_code": mapping.compound,
+			"spp_batch_number": mapping.spp_batch_number,
+			"native_batch_no": batch_info["name"],
+			"available_qty": flt(actual_qty),
+			"uom": "Kg"
+		}
+	except Exception as e:
+		frappe.log_error(title="validate_cut_bit_clip error", message=frappe.get_traceback())
+		return {"status": "Failed", "message": str(e)}
+
+@frappe.whitelist()
+def submit_cut_bit_transfer(payload):
+	"""
+	Handles Cut Bit Transfer:
+	1. Creates a Repack Stock Entry (Source -> Cut Bit Warehouse).
+	2. Retires the Sheeting Clip.
+	"""
+	if isinstance(payload, str):
+		payload = json.loads(payload)
+		
+	item_code = payload.get("item_code")
+	source_batch = payload.get("native_batch_no")
+	qty = flt(payload.get("qty"))
+	clip_name = payload.get("clip_name")
+	
+	if not all([item_code, source_batch, qty, clip_name]):
+		return {"status": "Failed", "message": _("Missing required parameters for Cut Bit Transfer.")}
+		
+	try:
+		SHEETING_WH = "Sheeting - SPP"
+		CUTBIT_WH = "Cutbit - SPP"
+		
+		# 1. Resolve/Create the Cutbit batch
+		cutbit_batch_id = f"Cutbit_{item_code}"
+		if not frappe.db.exists("Batch", cutbit_batch_id):
+			batch = frappe.get_doc({
+				"doctype": "Batch",
+				"batch_id": cutbit_batch_id,
+				"item_code": item_code
+			})
+			batch.insert(ignore_permissions=True)
+		
+		# 2. Create Stock Entry (Manufacture)
+		se = frappe.new_doc("Stock Entry")
+		se.purpose = "Manufacture"
+		se.stock_entry_type = "Manufacture"
+		se.company = "SPP India"
+		
+		# Row 1: Consume from original batch (Raw Material)
+		se.append("items", {
+			"item_code": item_code,
+			"s_warehouse": SHEETING_WH,
+			"qty": qty,
+			"transfer_qty": qty,
+			"batch_no": source_batch,
+			"is_finished_item": 0
+		})
+		
+		# Row 2: Produce into Cutbit batch (Finished Item)
+		se.append("items", {
+			"item_code": item_code,
+			"t_warehouse": CUTBIT_WH,
+			"qty": qty,
+			"transfer_qty": qty,
+			"batch_no": cutbit_batch_id,
+			"is_finished_item": 1
+		})
+		
+		se.insert(ignore_permissions=True)
+		se.submit()
+		
+		# 3. Retire Clip Mapping
+		frappe.db.sql(""" 
+			UPDATE `tabItem Clip Mapping` 
+			SET is_retired = 1 
+			WHERE sheeting_clip = %s AND is_retired = 0 
+		""", (clip_name,))
+		
+		frappe.db.commit()
+		
+		return {
+			"status": "Success",
+			"message": _("Cut Bit Transfer completed successfully."),
+			"stock_entry": se.name,
+			"impacted_clips": [clip_name]
+		}
+		
+	except Exception as e:
+		frappe.db.rollback()
+		frappe.log_error(title="submit_cut_bit_transfer error", message=frappe.get_traceback())
+		return {"status": "Failed", "message": str(e)}
