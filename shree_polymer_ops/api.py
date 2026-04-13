@@ -97,6 +97,7 @@ class TransactionEngine:
 		self.log = None
 		self.impacted_keys = set() # Track (item_code, warehouse, batch_no)
 		self.impacted_bundles = set() # Track Serial and Batch Bundle names
+		self.impacted_clips = [] # Track Sheeting Clip Mappings created
 		
 	def execute(self) -> Dict[str, Any]:
 		"""
@@ -197,6 +198,7 @@ class TransactionEngine:
 				"results": self.step_results,
 				"impacted_balances": balances,
 				"impacted_bundles": self._fetch_impacted_bundles(),
+				"impacted_clips": self.impacted_clips,
 				"generated_barcodes": self._get_generated_barcodes(),
 				"sync_error": sync_error,
 				"warnings": self._get_frappe_messages(),
@@ -910,14 +912,16 @@ class TransactionEngine:
 			
 		# Create Mappings
 		for clip in doc.get("sheeting_clip"):
-			frappe.get_doc({
+			mapping = frappe.get_doc({
 				"doctype": "Item Clip Mapping",
 				"compound": target_item,
 				"sheeting_clip": clip.sheeting_clip,
 				"is_retired": 0,
 				"spp_batch_number": target_batch_id,
 				"qty": total_qty
-			}).insert(ignore_permissions=True)
+			})
+			mapping.insert(ignore_permissions=True)
+			self.impacted_clips.append(mapping.as_dict())
 
 	def _generate_sheeting_serial(self, item_code, batch_no, clips=None):
 		"""
@@ -1361,7 +1365,7 @@ def get_available_sheeting_clips():
 	"""
 	try:
 		# Get all clips
-		all_clips = frappe.get_all("Sheeting Clip", fields=["name", "clip_no"])
+		all_clips = frappe.get_all("Sheeting Clip", fields=["name", "clip_name", "barcode_text"])
 		
 		# Get occupied clips (is_retired = 0)
 		occupied_clips = frappe.get_all("Item Clip Mapping", 
@@ -1374,7 +1378,8 @@ def get_available_sheeting_clips():
 			is_occupied = clip.name in occupied_clips
 			results.append({
 				"sheeting_clip": clip.name,
-				"clip_no": clip.clip_no,
+				"clip_no": clip.barcode_text or clip.clip_name, # Map to barcode_text for scanning
+				"clip_name": clip.clip_name,
 				"status": "Occupied" if is_occupied else "Available",
 				"is_available": not is_occupied
 			})
