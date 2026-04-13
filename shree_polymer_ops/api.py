@@ -675,6 +675,10 @@ class TransactionEngine:
 				})
 			)
 		
+		# SHEETING: Pre-submission for Sheeting Stock Entry
+		if doc.doctype == "Stock Entry" and doc.get("is_sheeting"):
+			self._handle_sheeting_pre_save(doc)
+
 		if set_missing:
 			if doc.doctype == "Stock Entry":
 				self._fix_missing_stock_entry_fields(doc)
@@ -704,6 +708,10 @@ class TransactionEngine:
 			
 			# Re-track after submit to catch any batch numbers generated during submission
 			self._track_impacted_keys(doc)
+			
+		# SHEETING: Post-submission for Sheeting Stock Entry
+		if doc.doctype == "Stock Entry" and doc.get("is_sheeting") and submit:
+			self._handle_sheeting_post_submit(doc)
 			
 		return doc.as_dict()
 
@@ -840,6 +848,106 @@ class TransactionEngine:
 						item.use_serial_batch_fields = 1
 		except Exception as e:
 			frappe.log_error(title="TransactionEngine Stock Entry Pre-Save Error", message=str(e))
+
+	def _handle_sheeting_pre_save(self, doc):
+		"""
+		Specialized logic for Sheeting transactions.
+		1. Validates selected clips are released.
+		2. Generates the next batch serial suffix (e.g., -1, -2).
+		"""
+		# 1. Validate Clips
+		clips = doc.get("sheeting_clip")
+		if not clips:
+			frappe.throw(_("At least one Sheeting Clip is required for the Sheeting Process."))
+		
+		for clip in clips:
+			occupied = frappe.db.get_value("Item Clip Mapping", 
+				{"sheeting_clip": clip.sheeting_clip, "is_retired": 0}, "name")
+			if occupied:
+				frappe.throw(_("Sheeting Clip {0} is currently occupied by another batch.").format(clip.sheeting_clip))
+
+		# 2. Generate Suffix for the produced batch
+		# Find the consumed compound batch (source)
+		source_batch = None
+		source_item = None
+		for item in doc.items:
+			if item.s_warehouse and not item.t_warehouse:
+				source_batch = item.spp_batch_number or item.batch_no
+				source_item = item.item_code
+				break
+		
+		if not source_batch:
+			frappe.throw(_("No source compound batch found in the stock entry items."))
+
+		# Generate the suffix
+		suffix = self._generate_sheeting_serial(source_item, source_batch, clips)
+		target_batch_id = f"{source_batch}-{suffix}"
+
+		# Assign to produced item
+		for item in doc.items:
+			if item.t_warehouse and not item.s_warehouse:
+				item.spp_batch_number = target_batch_id
+				item.mix_barcode = target_batch_id # For sheeting, we use the same ID for barcode
+
+	def _handle_sheeting_post_submit(self, doc):
+		"""
+		Post-submit logic for Sheeting.
+		Creates the Item Clip Mapping records to lock the clips.
+		"""
+		# Get the produced batch ID
+		target_batch_id = None
+		target_item = None
+		total_qty = 0
+		for item in doc.items:
+			if item.t_warehouse and not item.s_warehouse:
+				target_batch_id = item.spp_batch_number
+				target_item = item.item_code
+				total_qty = item.qty
+				break
+		
+		if not target_batch_id:
+			return # Should not happen given pre-save checks
+			
+		# Create Mappings
+		for clip in doc.get("sheeting_clip"):
+			frappe.get_doc({
+				"doctype": "Item Clip Mapping",
+				"compound": target_item,
+				"sheeting_clip": clip.sheeting_clip,
+				"is_retired": 0,
+				"spp_batch_number": target_batch_id,
+				"qty": total_qty
+			}).insert(ignore_permissions=True)
+
+	def _generate_sheeting_serial(self, item_code, batch_no, clips=None):
+		"""
+		Helper to fetch and increment the serial suffix for a batch.
+		Returns the integer serial number (1, 2, ...).
+		"""
+		# Get latest serial
+		current_serial = frappe.db.get_value("Warming Batch Serial No", 
+			{"spp_batch_number": batch_no}, "MAX(serial_no)") or 0
+		
+		new_serial = current_serial + 1
+		
+		# Create/Update Serial record
+		serial_doc = frappe.get_doc({
+			"doctype": "Warming Batch Serial No",
+			"posting_date": now_datetime().date(),
+			"compound": item_code,
+			"spp_batch_number": batch_no,
+			"serial_no": new_serial
+		})
+		
+		if clips:
+			for clip in clips:
+				serial_doc.append("sheeting_clips", {
+					"sheeting_clip": clip.sheeting_clip
+				})
+				
+		serial_doc.insert(ignore_permissions=True)
+		
+		return new_serial
 
 	def _is_valid_batch(self, item_code: str, batch_no: str) -> bool:
 		"""Check if a batch exists and belongs to the specified item."""
@@ -1244,3 +1352,37 @@ def retry_transaction(log_name):
 def remove_spl_characters(string):
 	char = ''.join(e for e in string if e.isalnum())
 	return char
+
+@frappe.whitelist()
+def get_available_sheeting_clips():
+	"""
+	Returns a list of all Sheeting Clips with their current availability status.
+	A clip is 'Available' if it has no active (is_retired=0) Item Clip Mapping.
+	"""
+	try:
+		# Get all clips
+		all_clips = frappe.get_all("Sheeting Clip", fields=["name", "clip_no"])
+		
+		# Get occupied clips (is_retired = 0)
+		occupied_clips = frappe.get_all("Item Clip Mapping", 
+			filters={"is_retired": 0}, 
+			pluck="sheeting_clip"
+		)
+		
+		results = []
+		for clip in all_clips:
+			is_occupied = clip.name in occupied_clips
+			results.append({
+				"sheeting_clip": clip.name,
+				"clip_no": clip.clip_no,
+				"status": "Occupied" if is_occupied else "Available",
+				"is_available": not is_occupied
+			})
+			
+		return {
+			"status": "Success",
+			"clips": results
+		}
+	except Exception as e:
+		frappe.log_error(title="get_available_sheeting_clips error", message=frappe.get_traceback())
+		return {"status": "Failed", "message": str(e)}
