@@ -92,6 +92,9 @@ class TransactionEngine:
 		self.reference_doctype = self.metadata.get('reference_doctype')
 		self.reference_name = self.reference_id or self.metadata.get('reference_name')
 		
+		# Inject target_system identify for conditional actions
+		self.context['target_system'] = "Ops"
+		
 		# Internal state
 		self.step_results = {}
 		self.log = None
@@ -495,6 +498,7 @@ class TransactionEngine:
 		"""
 		handlers = {
 			"create_doc": self._create_doc,
+			"create_bulk_clip_mappings": self._create_bulk_clip_mappings,
 			"submit_doc": self._submit_doc,
 			"update_doc": self._update_doc,
 			"cancel_doc": self._cancel_doc,
@@ -712,8 +716,9 @@ class TransactionEngine:
 			self._track_impacted_keys(doc)
 			
 		# SHEETING: Post-submission for Sheeting Stock Entry
-		if doc.doctype == "Stock Entry" and doc.get("is_sheeting") and submit:
-			self._handle_sheeting_post_submit(doc)
+		# DEPRECATED: Now handled by explicit 'create_bulk_clip_mappings' action in Console Template for better UX granularity.
+		# if doc.doctype == "Stock Entry" and doc.get("is_sheeting") and submit:
+		# 	self._handle_sheeting_post_submit(doc)
 			
 		return doc.as_dict()
 
@@ -890,6 +895,56 @@ class TransactionEngine:
 			if item.t_warehouse and not item.s_warehouse:
 				item.spp_batch_number = target_batch_id
 				item.mix_barcode = target_batch_id # For sheeting, we use the same ID for barcode
+
+	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
+		"""
+		Creates multiple Item Clip Mapping records in one step.
+		Expected params:
+		- clips: List of clip dicts (sheeting_clip, qty)
+		- compound: Item Code
+		- spp_batch_number: Batch ID
+		"""
+		clips = params.get("clips") or []
+		compound = params.get("compound")
+		spp_batch_number = params.get("spp_batch_number")
+		
+		# Validation
+		if not compound or not spp_batch_number:
+			frappe.throw(_("Compound and SPP Batch Number are required for clip mapping."))
+			
+		created_names = []
+		for clip_data in clips:
+			clip_name = clip_data.get("sheeting_clip")
+			qty = clip_data.get("qty")
+			
+			if not clip_name: continue
+			
+			# Check for existing active mapping
+			existing = frappe.db.get_value("Item Clip Mapping", 
+				{"sheeting_clip": clip_name, "is_retired": 0}, 
+				["name", "spp_batch_number"], as_dict=True)
+				
+			if existing:
+				# If it's already mapped to THIS batch, skip
+				if existing.spp_batch_number == spp_batch_number:
+					created_names.append(existing.name)
+					continue
+				else:
+					frappe.throw(_("Clip {0} is already active for batch {1}").format(clip_name, existing.spp_batch_number))
+			
+			mapping = frappe.get_doc({
+				"doctype": "Item Clip Mapping",
+				"compound": compound,
+				"sheeting_clip": clip_name,
+				"spp_batch_number": spp_batch_number,
+				"qty": qty,
+				"is_retired": 0
+			})
+			mapping.insert(ignore_permissions=True)
+			created_names.append(mapping.name)
+			self.impacted_clips.append(mapping.as_dict())
+			
+		return {"status": "Success", "mappings": created_names}
 
 	def _handle_sheeting_post_submit(self, doc):
 		"""
