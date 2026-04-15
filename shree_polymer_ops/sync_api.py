@@ -21,6 +21,30 @@ def ping():
 
 
 @frappe.whitelist()
+def check_previous_rejection(item_code, batch_no):
+	"""
+	Check if there is a previously rejected Quality Inspection for this batch.
+	Used by the Console to trigger mandatory 'Retest Reason' field.
+	"""
+	existing_rejection = frappe.db.get_value(
+		"Quality Inspection",
+		{"item_code": item_code, "batch_no": batch_no, "status": "Rejected", "docstatus": ["!=", 2]},
+		["name", "creation"],
+		as_dict=True,
+		order_by="creation desc"
+	)
+	
+	if existing_rejection:
+		return {
+			"is_retest": True,
+			"previous_rejection_date": existing_rejection.creation,
+			"previous_rejection_name": existing_rejection.name
+		}
+	
+	return {"is_retest": False}
+
+
+@frappe.whitelist()
 def register_oauth_client(client_name, redirect_uri, instance_id=None):
 	"""
 	Register (or update) an OAuth 2.0 Client for a console instance.
