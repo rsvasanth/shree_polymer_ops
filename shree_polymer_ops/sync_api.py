@@ -317,7 +317,8 @@ def get_master_updates(last_sync_time=None, doctypes=None):
 		"BOM": get_boms,
 		"Employee": get_employees,
 		"User": get_users,
-		"Batch": get_batches
+		"Batch": get_batches,
+		"Console Sheeting Clip": get_sheeting_clips
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
@@ -373,6 +374,20 @@ def get_batches(last_sync_time=None):
 		filters["modified"] = [">=", last_sync_time]
 		
 	return frappe.get_all("Batch", fields=fields, filters=filters, limit=1000, order_by="modified asc")
+
+
+def get_sheeting_clips(last_sync_time=None):
+	"""Get sheeting clips with barcode data."""
+	filters = {"disabled": 0}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+		
+	return frappe.get_all(
+		"Sheeting Clip", 
+		fields=["name", "clip_name", "barcode_text", "modified"], 
+		filters=filters,
+		limit=1000
+	)
 
 
 def get_item_groups(last_sync_time=None):
