@@ -378,7 +378,7 @@ def get_batches(last_sync_time=None):
 
 def get_sheeting_clips(last_sync_time=None):
 	"""Get sheeting clips with barcode data."""
-	filters = {"disabled": 0}
+	filters = {}
 	if last_sync_time:
 		filters["modified"] = [">=", last_sync_time]
 		
