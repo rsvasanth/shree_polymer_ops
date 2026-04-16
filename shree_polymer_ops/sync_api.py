@@ -343,7 +343,7 @@ def get_master_updates(last_sync_time=None, doctypes=None):
 		"Employee": get_employees,
 		"User": get_users,
 		"Batch": get_batches,
-		"Console Sheeting Clip": get_sheeting_clips
+		"Sheeting Clip": get_sheeting_clips
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
