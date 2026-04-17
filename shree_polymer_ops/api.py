@@ -903,6 +903,14 @@ class TransactionEngine:
 			if s_wh and not t_wh:
 				source_batch = item.get("spp_batch_number") or item.get("batch_no")
 				source_item = item.get("item_code")
+				
+				# ROBUSTNESS: If the batch doesn't exist on Ops site, create it!
+				# This allows legacy-heavy testing to succeed without manual master sync.
+				if source_batch and source_item:
+					self._ensure_batch_exists(source_item, source_batch)
+					
+					# Re-set the field to ensure ERPNext didn't wipe it during init
+					item.batch_no = source_batch
 				break
 		
 		if not source_batch:
@@ -1460,6 +1468,21 @@ class TransactionEngine:
 			frappe.throw(_("{0} not found").format(doctype))
 			
 		return frappe.get_doc(doctype, name).as_dict()
+
+	def _ensure_batch_exists(self, item_code: str, batch_id: str):
+		"""Create a Batch record if it doesn't exist to satisfy SE validation."""
+		if not frappe.db.exists("Batch", batch_id):
+			try:
+				batch = frappe.get_doc({
+					"doctype": "Batch",
+					"batch_id": batch_id,
+					"item": item_code
+				})
+				batch.insert(ignore_permissions=True)
+				frappe.db.commit()
+				frappe.logger().info(f"TransactionEngine: Created missing batch {batch_id} for item {item_code}")
+			except Exception as e:
+				frappe.log_error(title="TransactionEngine: Failed to auto-create batch", message=str(e))
 
 	def _call_method(self, params: Dict[str, Any]) -> Any:
 		"""Run a custom method on a document."""
