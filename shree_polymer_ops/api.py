@@ -906,9 +906,27 @@ class TransactionEngine:
 				break
 		
 		if not source_batch:
-			# Log the item warehouses for debugging if identification fails
-			wh_summary = [f"Row {i}: s={it.get('s_warehouse')}, t={it.get('t_warehouse')}" for i, it in enumerate(doc.items)]
-			frappe.log_error(title="Sheeting Batch ID Failure", message=f"Items: {wh_summary}")
+			# EXHAUSTIVE DIAGNOSTIC LOGGING
+			# Capture the state of all items to understand why identification is failing.
+			items_state = []
+			for it in doc.items:
+				items_state.append({
+					"idx": it.idx,
+					"item_code": it.item_code,
+					"s_warehouse": it.s_warehouse,
+					"t_warehouse": it.t_warehouse,
+					"batch_no": it.batch_no,
+					"spp_batch_number": it.get("spp_batch_number")
+				})
+			
+			frappe.log_error(
+				title="Sheeting Batch ID Failure", 
+				message=frappe.as_json({
+					"doc_purpose": doc.purpose,
+					"doc_type": doc.stock_entry_type,
+					"items": items_state
+				})
+			)
 			frappe.throw(_("No source compound batch found in the stock entry items."))
 
 		# Generate the suffix
