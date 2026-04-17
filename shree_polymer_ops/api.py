@@ -1786,52 +1786,77 @@ def submit_cut_bit_transfer(payload):
 	try:
 		SHEETING_WH = "Sheeting - SPP"
 		CUTBIT_WH = "Cutbit - SPP"
+		COMPANY = "Shree Polymer Products"
 		
-		# 1. Resolve/Create the Cutbit batch
-		cutbit_batch_id = f"Cutbit_{item_code}"
-		if not frappe.db.exists("Batch", cutbit_batch_id):
-			batch = frappe.get_doc({
-				"doctype": "Batch",
-				"batch_id": cutbit_batch_id,
-				"item_code": item_code
-			})
-			batch.insert(ignore_permissions=True)
-		
-		# 2. Create Stock Entry (Manufacture)
+		# Allow bulk items or single item fallback
+		items_to_process = payload.get("items", [])
+		if not items_to_process and all([item_code, source_batch, qty]):
+			items_to_process = [{
+				"item_code": item_code,
+				"batch_no": source_batch,
+				"qty": qty,
+				"clip_name": clip_name
+			}]
+
+		if not items_to_process:
+			return {"status": "Failed", "message": _("No items provided for transfer.")}
+
+		# Creates a single Repack Stock Entry for all clips
 		se = frappe.new_doc("Stock Entry")
-		se.purpose = "Manufacture"
-		se.stock_entry_type = "Manufacture"
-		se.company = "SPP India"
+		se.purpose = "Repack"
+		se.stock_entry_type = "Repack"
+		se.company = COMPANY
 		
-		# Row 1: Consume from original batch (Raw Material)
-		se.append("items", {
-			"item_code": item_code,
-			"s_warehouse": SHEETING_WH,
-			"qty": qty,
-			"transfer_qty": qty,
-			"batch_no": source_batch,
-			"is_finished_item": 0
-		})
-		
-		# Row 2: Produce into Cutbit batch (Finished Item)
-		se.append("items", {
-			"item_code": item_code,
-			"t_warehouse": CUTBIT_WH,
-			"qty": qty,
-			"transfer_qty": qty,
-			"batch_no": cutbit_batch_id,
-			"is_finished_item": 1
-		})
+		impacted_clips = []
+		for it in items_to_process:
+			i_code = it.get("item_code")
+			s_batch = it.get("batch_no")
+			i_qty = flt(it.get("qty"))
+			c_name = it.get("clip_name")
+			
+			# 1. Resolve/Create the Cutbit batch
+			cutbit_batch_id = f"Cutbit_{i_code}"
+			if not frappe.db.exists("Batch", cutbit_batch_id):
+				batch = frappe.get_doc({
+					"doctype": "Batch",
+					"batch_id": cutbit_batch_id,
+					"item_code": i_code
+				})
+				batch.insert(ignore_permissions=True)
+			
+			# Row 1: Consume (Source)
+			se.append("items", {
+				"item_code": i_code,
+				"s_warehouse": SHEETING_WH,
+				"qty": i_qty,
+				"transfer_qty": i_qty,
+				"batch_no": s_batch,
+				"is_finished_item": 0
+			})
+			
+			# Row 2: Produce (Target)
+			se.append("items", {
+				"item_code": i_code,
+				"t_warehouse": CUTBIT_WH,
+				"qty": i_qty,
+				"transfer_qty": i_qty,
+				"batch_no": cutbit_batch_id,
+				"is_finished_item": 1
+			})
+			
+			if c_name:
+				impacted_clips.append(c_name)
 		
 		se.insert(ignore_permissions=True)
 		se.submit()
 		
-		# 3. Retire Clip Mapping
-		frappe.db.sql(""" 
-			UPDATE `tabItem Clip Mapping` 
-			SET is_retired = 1 
-			WHERE sheeting_clip = %s AND is_retired = 0 
-		""", (clip_name,))
+		# 3. Retire Clip Mappings
+		if impacted_clips:
+			frappe.db.sql(""" 
+				UPDATE `tabItem Clip Mapping` 
+				SET is_retired = 1 
+				WHERE sheeting_clip IN %s AND is_retired = 0 
+			""", (tuple(impacted_clips),))
 		
 		frappe.db.commit()
 		
