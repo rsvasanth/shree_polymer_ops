@@ -309,21 +309,24 @@ def get_master_updates(last_sync_time=None, doctypes=None):
 		"UOM": get_uoms,
 		"Warehouse": get_warehouses,
 		"Item": get_items,
+		"Quality Parameter": get_quality_parameters,
+		"Quality Inspection Template": get_quality_templates,
+		"Quality Template Parameter": get_quality_template_params,
 		"Workstation": get_workstations,
 		"Operation": get_operations,
 		"BOM": get_boms,
 		"Employee": get_employees,
 		"User": get_users,
-		"Quality Parameter": get_quality_parameters,
-		"Quality Inspection Template": get_quality_inspection_templates,
-		"Quality Template Parameter": get_quality_template_parameters,
 		"Batch": get_batches,
 		"Sheeting Clip": get_sheeting_clips
 	}
 
-	for dt, ts in sync_map.items():
+	# 1. Capture server time immediately to ensure consistent deltas
+	server_time = frappe.utils.now()
+
+	for dt in doctypes:
 		if dt in mapping:
-			result[dt] = mapping[dt](last_sync_time=ts)
+			result[dt] = mapping[dt](last_sync_time=last_sync_time)
 
 	# 2. Optimized Child Tables: Only pull children for the parents in the current delta
 	if "BOM" in result and result["BOM"]:
