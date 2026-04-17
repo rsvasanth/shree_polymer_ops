@@ -897,12 +897,18 @@ class TransactionEngine:
 		source_batch = None
 		source_item = None
 		for item in doc.items:
-			if item.s_warehouse and not item.t_warehouse:
-				source_batch = item.spp_batch_number or item.batch_no
-				source_item = item.item_code
+			s_wh = item.get("s_warehouse")
+			t_wh = item.get("t_warehouse")
+			# A strictly consumed item has s_warehouse set but NO t_warehouse
+			if s_wh and not t_wh:
+				source_batch = item.get("spp_batch_number") or item.get("batch_no")
+				source_item = item.get("item_code")
 				break
 		
 		if not source_batch:
+			# Log the item warehouses for debugging if identification fails
+			wh_summary = [f"Row {i}: s={it.get('s_warehouse')}, t={it.get('t_warehouse')}" for i, it in enumerate(doc.items)]
+			frappe.log_error(title="Sheeting Batch ID Failure", message=f"Items: {wh_summary}")
 			frappe.throw(_("No source compound batch found in the stock entry items."))
 
 		# Generate the suffix
