@@ -909,6 +909,13 @@ class TransactionEngine:
 				source_batch = item.get("spp_batch_number") or item.get("batch_no")
 				source_item = item.get("item_code")
 				
+				# BATCH NAMING FIX: If the source_batch is an internal ERPNext name (starts with C_),
+				# resolve it back to the short Mix Barcode for the sheeting suffix prefix.
+				if source_batch and source_batch.startswith("C_") and "/" in source_batch:
+					barcode_ref = frappe.db.get_value("Batch", source_batch, "mix_barcode")
+					if barcode_ref:
+						source_batch = barcode_ref
+				
 				# ROBUSTNESS: If the batch doesn't exist on Ops site, create it!
 				# This allows legacy-heavy testing to succeed without manual master sync.
 				if source_batch and source_item:
