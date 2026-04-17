@@ -1459,6 +1459,21 @@ class TransactionEngine:
 		doc.insert(ignore_permissions=True)
 		return doc.as_dict()
 
+	def create_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
+		"""Generic document creation handler with inbound parameter normalization."""
+		doctype = params.get('doctype')
+		
+		# Proactively resolve batch identifiers for Stock Entries to prevent ERPNext
+		# from wiping scanned barcodes that it doesn't recognize as primary keys.
+		if doctype == "Stock Entry":
+			self._resolve_batch_identifiers(params)
+			
+		doc = frappe.get_doc(params)
+		if self.is_dry_run:
+			return doc.as_dict()
+		doc.insert(ignore_permissions=True)
+		return doc.as_dict()
+
 	def _get_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Fetch an existing document by name or filters."""
 		doctype = params.get('doctype')
@@ -1483,6 +1498,34 @@ class TransactionEngine:
 				frappe.logger().info(f"TransactionEngine: Created missing batch {batch_id} for item {item_code}")
 			except Exception as e:
 				frappe.log_error(title="TransactionEngine: Failed to auto-create batch", message=str(e))
+
+	def _resolve_batch_identifiers(self, params: Dict[str, Any]):
+		"""
+		Normalize batch_no from scanned barcode to internal ERPNext Name.
+		This prevents ERPNext from wiping 'batch_no' if it doesn't exist as a primary key.
+		"""
+		items = params.get("items", [])
+		for item in items:
+			batch_id = item.get("batch_no") or item.get("spp_batch_number")
+			item_code = item.get("item_code")
+			
+			if batch_id and item_code:
+				# 1. Resolve internal batch name from scanned barcode
+				# Check if it's already the primary key
+				real_batch_name = None
+				if frappe.db.exists("Batch", batch_id):
+					real_batch_name = batch_id
+				else:
+					# Search by SPP Batch No (barcode)
+					real_batch_name = frappe.db.get_value("Batch", 
+						{"item": item_code, "spp_batch_number": batch_id}, "name")
+				
+				if real_batch_name:
+					item["batch_no"] = real_batch_name
+				else:
+					# 2. Fallback: Auto-create if it's a legacy batch
+					self._ensure_batch_exists(item_code, batch_id)
+					item["batch_no"] = batch_id
 
 	def _call_method(self, params: Dict[str, Any]) -> Any:
 		"""Run a custom method on a document."""
