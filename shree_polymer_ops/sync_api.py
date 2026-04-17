@@ -314,17 +314,26 @@ def get_console_bootstrap_data():
 
 
 @frappe.whitelist()
-def get_master_updates(last_sync_time=None, doctypes=None):
+def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 	"""
 	Get only master data modified since last_sync_time.
-	Granular control over specific doctypes.
+	Supports granular per-doctype timestamps via sync_map.
 	"""
-	if isinstance(doctypes, str):
-		import json
-		doctypes = json.loads(doctypes)
-	
-	if not doctypes:
-		return {"status": "success", "data": {}}
+	import json as _json
+
+	# Build the per-doctype timestamp map
+	if sync_map:
+		# New path: each doctype has its own timestamp
+		if isinstance(sync_map, str):
+			sync_map = _json.loads(sync_map)
+		dt_ts_map = sync_map
+	elif doctypes:
+		# Legacy path: same timestamp for all doctypes
+		if isinstance(doctypes, str):
+			doctypes = _json.loads(doctypes)
+		dt_ts_map = {dt: last_sync_time for dt in doctypes}
+	else:
+		return {}
 
 	result = {}
 	
@@ -334,19 +343,22 @@ def get_master_updates(last_sync_time=None, doctypes=None):
 		"UOM": get_uoms,
 		"Warehouse": get_warehouses,
 		"Item": get_items,
+		"Quality Parameter": get_quality_parameters,
+		"Quality Inspection Template": get_quality_templates,
+		"Quality Template Parameter": get_quality_template_params,
 		"Workstation": get_workstations,
 		"Operation": get_operations,
 		"BOM": get_boms,
 		"Employee": get_employees,
 		"User": get_users,
-		"Quality Parameter": get_quality_parameters,
-		"Quality Inspection Template": get_quality_inspection_templates,
-		"Quality Template Parameter": get_quality_template_parameters,
 		"Batch": get_batches,
 		"Sheeting Clip": get_sheeting_clips
 	}
 
-	for dt, ts in sync_map.items():
+	# 1. Capture server time immediately to ensure consistent deltas
+	server_time = frappe.utils.now()
+
+	for dt, ts in dt_ts_map.items():
 		if dt in mapping:
 			result[dt] = mapping[dt](last_sync_time=ts)
 
