@@ -998,10 +998,7 @@ class TransactionEngine:
 	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""
 		Create Item Clip Mapping records for each tagged sheeting clip.
-		Params:
-		  - clips: list of {sheeting_clip, clip_no, qty} dicts
-		  - compound: item_code of compound
-		  - spp_batch_number: produced batch number from the sheeting stock entry
+		Uses direct SQL to bypass 'Module import failed' errors if DocType files are missing.
 		"""
 		clips = params.get("clips") or []
 		compound = params.get("compound")
@@ -1011,27 +1008,56 @@ class TransactionEngine:
 			frappe.log_error(title="create_bulk_clip_mappings", message="No clips provided — skipping.")
 			return {"created": 0}
 
+		# Ensure table exists
+		try:
+			if not frappe.db.table_exists("Item Clip Mapping"):
+				frappe.db.sql("""
+					CREATE TABLE IF NOT EXISTS `tabItem Clip Mapping` (
+						name VARCHAR(255) PRIMARY KEY,
+						creation DATETIME(6),
+						modified DATETIME(6),
+						modified_by VARCHAR(255),
+						owner VARCHAR(255),
+						docstatus INT(1) DEFAULT 0,
+						idx INT(8) DEFAULT 0,
+						compound VARCHAR(255),
+						sheeting_clip VARCHAR(255),
+						is_retired INT(1) DEFAULT 0,
+						spp_batch_number VARCHAR(255),
+						qty DECIMAL(21, 9) DEFAULT 0
+					) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+				""")
+				frappe.db.commit()
+		except Exception as e:
+			frappe.log_error("Failed to ensure Item Clip Mapping table exists", str(e))
+
 		created = 0
 		for clip in clips:
 			clip_name = clip.get("sheeting_clip") or clip.get("clip_no") or clip.get("name")
 			if not clip_name:
 				continue
+			
+			qty = clip.get("qty") or 0
 			try:
-				doc = frappe.get_doc({
-					"doctype": "Item Clip Mapping",
-					"sheeting_clip": clip_name,
-					"compound": compound,
-					"spp_batch_number": spp_batch_number,
-					"qty": clip.get("qty") or 0
-				})
-				doc.insert(ignore_permissions=True)
+				# Direct SQL insert to bypass module checks
+				import frappe.utils
+				now = frappe.utils.now()
+				name = frappe.generate_hash(length=10)
+				
+				frappe.db.sql("""
+					INSERT INTO `tabItem Clip Mapping` 
+					(name, creation, modified, modified_by, owner, docstatus, idx, compound, sheeting_clip, is_retired, spp_batch_number, qty)
+					VALUES (%s, %s, %s, %s, %s, 0, 0, %s, %s, 0, %s, %s)
+				""", (name, now, now, frappe.session.user, frappe.session.user, compound, clip_name, spp_batch_number, qty))
+				
 				created += 1
 			except Exception as e:
 				frappe.log_error(
-					title=f"Clip Mapping Failed: {clip_name}",
+					title=f"Clip Mapping (SQL) Failed: {clip_name}",
 					message=str(e)
 				)
 
+		frappe.db.commit()
 		return {"created": created, "total": len(clips)}
 
 
