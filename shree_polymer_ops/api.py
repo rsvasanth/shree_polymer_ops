@@ -499,7 +499,8 @@ class TransactionEngine:
 			"make_mapped_doc": self._make_mapped_doc,
 			"get_doc": self._get_doc,
 			"call_method": self._call_method,
-			"set_value": self._set_value
+			"set_value": self._set_value,
+			"create_bulk_clip_mappings": self._create_bulk_clip_mappings
 		}
 		
 		handler = handlers.get(action)
@@ -993,7 +994,47 @@ class TransactionEngine:
 		doctype, name = params.get('doctype'), params.get('name')
 		frappe.db.set_value(doctype, name, params.get('values', {}))
 		return frappe.get_doc(doctype, name).as_dict()
-	
+
+	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
+		"""
+		Create Item Clip Mapping records for each tagged sheeting clip.
+		Params:
+		  - clips: list of {sheeting_clip, clip_no, qty} dicts
+		  - compound: item_code of compound
+		  - spp_batch_number: produced batch number from the sheeting stock entry
+		"""
+		clips = params.get("clips") or []
+		compound = params.get("compound")
+		spp_batch_number = params.get("spp_batch_number")
+
+		if not clips:
+			frappe.log_error(title="create_bulk_clip_mappings", message="No clips provided — skipping.")
+			return {"created": 0}
+
+		created = 0
+		for clip in clips:
+			clip_name = clip.get("sheeting_clip") or clip.get("clip_no") or clip.get("name")
+			if not clip_name:
+				continue
+			try:
+				doc = frappe.get_doc({
+					"doctype": "Item Clip Mapping",
+					"sheeting_clip": clip_name,
+					"compound": compound,
+					"spp_batch_number": spp_batch_number,
+					"qty": clip.get("qty") or 0
+				})
+				doc.insert(ignore_permissions=True)
+				created += 1
+			except Exception as e:
+				frappe.log_error(
+					title=f"Clip Mapping Failed: {clip_name}",
+					message=str(e)
+				)
+
+		return {"created": created, "total": len(clips)}
+
+
 	def _cancel_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Cancel a submitted document."""
 		doc = frappe.get_doc(params.get('doctype'), params.get('name'))
