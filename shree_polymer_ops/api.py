@@ -1507,7 +1507,8 @@ class TransactionEngine:
 	def _resolve_batch_identifiers(self, params: Dict[str, Any]):
 		"""
 		Normalize batch_no from scanned barcode to internal ERPNext Name.
-		FORCE sets the 'name' field so ERPNext doesn't wipe it.
+		Searches by batch_id field FIRST to find the real batch, avoiding
+		ghost batches that may have been auto-created with the barcode as name.
 		"""
 		items = params.get("items", [])
 		for item in items:
@@ -1515,34 +1516,29 @@ class TransactionEngine:
 			item_code = item.get("item_code")
 			
 			if batch_id and item_code:
-				# 1. Resolve internal batch name from scanned barcode
 				real_batch_name = None
 				
-				# Check if the provided ID is already the primary key (the long name)
-				if frappe.db.exists("Batch", batch_id):
-					real_batch_name = batch_id
-				else:
-					# Search by batch_id (the short barcode stored in Batch)
-					real_batch_name = frappe.db.get_value("Batch", 
-						{"item": item_code, "batch_id": batch_id}, "name")
+				# 1. FIRST: Search by batch_id field (the short barcode stored on the real batch)
+				# This is the most reliable lookup — it finds the REAL batch, not a ghost.
+				real_batch_name = frappe.db.get_value("Batch", 
+					{"item": item_code, "batch_id": batch_id}, "name")
+				
+				# 2. FALLBACK: Check if the provided ID is already the real primary key
+				# (e.g., user passed "C_EH0039/26/04/17/001" directly)
+				if not real_batch_name and frappe.db.exists("Batch", batch_id):
+					# Only use it if it's the LONG format (contains '/'), not a short barcode
+					if "/" in batch_id:
+						real_batch_name = batch_id
 				
 				if real_batch_name:
-					# CRITICAL: Always use the internal name (primary key) in batch_no
 					item["batch_no"] = real_batch_name
-					# Keep the short barcode in spp_batch_number for our suffix logic
 					item["spp_batch_number"] = batch_id
 				else:
-					# 2. Fallback: Auto-create if it's a legacy batch
-					# Note: _ensure_batch_exists creates it. We should use whatever ID it was created with.
-					self._ensure_batch_exists(item_code, batch_id)
-					
-					# ERPNext v15 might use the provided batch_id as Name if Naming Series is off
-					# or generate a new one. Let's fetch whichever one just got created.
-					created_name = frappe.db.get_value("Batch", 
-						{"item": item_code, "batch_id": batch_id}, "name")
-					
-					item["batch_no"] = created_name or batch_id
-					item["spp_batch_number"] = batch_id
+					# No batch found — log but do NOT auto-create ghost batches
+					frappe.log_error(
+						title="Sheeting Batch Resolution Failed",
+						message=f"Could not resolve batch for item={item_code}, barcode={batch_id}"
+					)
 
 	def _call_method(self, params: Dict[str, Any]) -> Any:
 		"""Run a custom method on a document."""
