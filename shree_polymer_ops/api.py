@@ -409,7 +409,11 @@ class TransactionEngine:
 	def _get_placeholder_value(self, expression: str) -> Any:
 		"""
 		Helper to extract value from context or step results based on dot-path.
+		Supports array indexing like items[0].fieldname.
 		"""
+		# Regular expression to catch part_name[index]
+		index_pattern = re.compile(r"^(.+)\[(\d+)\]$")
+		
 		parts = expression.split('.')
 		root_key = parts[0]
 		
@@ -423,7 +427,6 @@ class TransactionEngine:
 			value = self.context
 		else:
 			# NEW: Flex search by doctype name if direct step_id match fails
-			# Allows using {{stock_entry.name}} if a previous step created a Stock Entry
 			for res in self.step_results.values():
 				if isinstance(res, dict) and res.get('doctype') and res['doctype'].lower().replace(" ", "_") == root_key.lower():
 					value = res
@@ -432,16 +435,31 @@ class TransactionEngine:
 			if value is None:
 				frappe.throw(_("Reference not found: {0}").format(root_key))
 		
-		# Path resolution (e.g., step_1.doc.name or stock_entry.name)
+		# Path resolution (e.g., step_1.doc.items[0].name)
 		for part in parts[1:]:
+			if value is None:
+				return None
+				
+			# Check for array indexing: part[0]
+			match = index_pattern.match(part)
+			idx = None
+			if match:
+				part = match.group(1)
+				idx = int(match.group(2))
+			
+			# Get the property value
 			if isinstance(value, dict):
 				value = value.get(part)
 			else:
-				# If value is not a dict, try to get an attribute, but if it's None, stop.
-				if value is None:
-					return None
 				value = getattr(value, part, None)
 				
+			# If we have an index, extract from list
+			if idx is not None and isinstance(value, list):
+				if idx < len(value):
+					value = value[idx]
+				else:
+					value = None
+					
 		return value
 	
 	def _eval_condition(self, condition: str) -> bool:
