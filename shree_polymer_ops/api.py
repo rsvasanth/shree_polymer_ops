@@ -1522,9 +1522,9 @@ class TransactionEngine:
 				if frappe.db.exists("Batch", batch_id):
 					real_batch_name = batch_id
 				else:
-					# Search by SPP Batch No (short barcode)
+					# Search by batch_id (the short barcode stored in Batch)
 					real_batch_name = frappe.db.get_value("Batch", 
-						{"item": item_code, "spp_batch_number": batch_id}, "name")
+						{"item": item_code, "batch_id": batch_id}, "name")
 				
 				if real_batch_name:
 					# CRITICAL: Always use the internal name (primary key) in batch_no
