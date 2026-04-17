@@ -906,23 +906,21 @@ class TransactionEngine:
 			t_wh = item.get("t_warehouse")
 			# A strictly consumed item has s_warehouse set but NO t_warehouse
 			if s_wh and not t_wh:
-				source_batch = item.get("spp_batch_number") or item.get("batch_no")
-				source_item = item.get("item_code")
-				
 				# BATCH NAMING FIX: If the source_batch is an internal ERPNext name (starts with C_),
 				# resolve it back to the short Mix Barcode for the sheeting suffix prefix.
+				actual_source_batch = item.get("batch_no")
+				source_batch = item.get("spp_batch_number") or actual_source_batch
+				source_item = item.get("item_code")
+				
 				if source_batch and source_batch.startswith("C_") and "/" in source_batch:
-					barcode_ref = frappe.db.get_value("Batch", source_batch, "mix_barcode")
+					barcode_ref = frappe.db.get_value("Stock Entry Detail", {"batch_no": source_batch}, "mix_barcode")
 					if barcode_ref:
 						source_batch = barcode_ref
 				
-				# ROBUSTNESS: If the batch doesn't exist on Ops site, create it!
-				# This allows legacy-heavy testing to succeed without manual master sync.
+				# ROBUSTNESS: Ensure the batch exists (using the resolved Mix ID or original)
 				if source_batch and source_item:
 					self._ensure_batch_exists(source_item, source_batch)
-					
-					# Re-set the field to ensure ERPNext didn't wipe it during init
-					item.batch_no = source_batch
+					# DO NOT overwrite item.batch_no here as it might be an internal name required for SE validation
 				break
 		
 		if not source_batch:
