@@ -550,6 +550,11 @@ class TransactionEngine:
 		set_missing = params.pop('__set_missing_values', False)
 		run_methods = params.pop('__run_methods', [])
 		
+		# CRITICAL: Resolve batch identifiers BEFORE frappe.get_doc() which will
+		# wipe any batch_no that doesn't match an existing Batch primary key.
+		if params.get('doctype') == 'Stock Entry':
+			self._resolve_batch_identifiers(params)
+		
 		doc = frappe.get_doc(params)
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
