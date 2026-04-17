@@ -1502,7 +1502,7 @@ class TransactionEngine:
 	def _resolve_batch_identifiers(self, params: Dict[str, Any]):
 		"""
 		Normalize batch_no from scanned barcode to internal ERPNext Name.
-		This prevents ERPNext from wiping 'batch_no' if it doesn't exist as a primary key.
+		FORCE sets the 'name' field so ERPNext doesn't wipe it.
 		"""
 		items = params.get("items", [])
 		for item in items:
@@ -1511,21 +1511,33 @@ class TransactionEngine:
 			
 			if batch_id and item_code:
 				# 1. Resolve internal batch name from scanned barcode
-				# Check if it's already the primary key
 				real_batch_name = None
+				
+				# Check if the provided ID is already the primary key (the long name)
 				if frappe.db.exists("Batch", batch_id):
 					real_batch_name = batch_id
 				else:
-					# Search by SPP Batch No (barcode)
+					# Search by SPP Batch No (short barcode)
 					real_batch_name = frappe.db.get_value("Batch", 
 						{"item": item_code, "spp_batch_number": batch_id}, "name")
 				
 				if real_batch_name:
+					# CRITICAL: Always use the internal name (primary key) in batch_no
 					item["batch_no"] = real_batch_name
+					# Keep the short barcode in spp_batch_number for our suffix logic
+					item["spp_batch_number"] = batch_id
 				else:
 					# 2. Fallback: Auto-create if it's a legacy batch
+					# Note: _ensure_batch_exists creates it. We should use whatever ID it was created with.
 					self._ensure_batch_exists(item_code, batch_id)
-					item["batch_no"] = batch_id
+					
+					# ERPNext v15 might use the provided batch_id as Name if Naming Series is off
+					# or generate a new one. Let's fetch whichever one just got created.
+					created_name = frappe.db.get_value("Batch", 
+						{"item": item_code, "batch_id": batch_id}, "name")
+					
+					item["batch_no"] = created_name or batch_id
+					item["spp_batch_number"] = batch_id
 
 	def _call_method(self, params: Dict[str, Any]) -> Any:
 		"""Run a custom method on a document."""
