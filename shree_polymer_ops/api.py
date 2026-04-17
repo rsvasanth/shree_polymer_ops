@@ -957,7 +957,8 @@ class TransactionEngine:
 		for item in doc.items:
 			if item.t_warehouse and not item.s_warehouse:
 				item.spp_batch_number = target_batch_id
-				item.mix_barcode = target_batch_id # For sheeting, we use the same ID for barcode
+				# LEGACY ALIGNMENT: mix_barcode must be [ItemCode]_[MixID]
+				item.mix_barcode = f"{item.item_code}_{source_batch}"
 
 	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""
