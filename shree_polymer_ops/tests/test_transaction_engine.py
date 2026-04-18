@@ -292,6 +292,48 @@ class TestTransactionEngine(unittest.TestCase):
 		self.assertIn("/files/test_doc_1.pdf", urls)
 		self.assertIn("/files/test_img_2.png", urls)
 
+	def test_impacted_qi_capture(self):
+		"""Test that Quality Inspection data is captured and returned in impacted_qi."""
+		payload = {
+			"context": {"console_id": "TEST_QI", "operator": "mes_user"},
+			"metadata": {"process_name": "QI Test"},
+			"sequence": [
+				{
+					"step_id": "create_qi",
+					"action": "create_doc",
+					"params": {
+						"doctype": "Quality Inspection",
+						"inspection_type": "In Process",
+						"item_code": "TEST-MU-ITEM",
+						"batch_no": "TEST-BATCH-001",
+						"status": "Rejected",
+						"deviation_reason": "Test Rejection",
+						"sample_size": 1,
+						"readings": [
+							{
+								"specification": "Hardness",
+								"reading_1": "45",
+								"status": "Rejected",
+								"min_value": "50",
+								"max_value": "60"
+							}
+						]
+					}
+				}
+			]
+		}
+		
+		result = process_transaction(json.dumps(payload))
+		self.assertEqual(result["status"], "success")
+		self.assertIn("impacted_qi", result)
+		self.assertTrue(len(result["impacted_qi"]) > 0)
+		
+		qi_data = result["impacted_qi"][0]
+		self.assertEqual(qi_data["status"], "Rejected")
+		self.assertEqual(qi_data["item_code"], "TEST-MU-ITEM")
+		self.assertEqual(len(qi_data["readings"]), 1)
+		self.assertEqual(qi_data["readings"][0]["specification"], "Hardness")
+
 
 def create_test_fixtures():
 	"""Create a complete manufacturing setup for orchestration tests."""
