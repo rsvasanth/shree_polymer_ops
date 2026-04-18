@@ -686,12 +686,20 @@ class TransactionEngine:
 					})
 
 			# Ensure mandatory `value` field is set on ALL reading rows
+			# AND ensure numeric values are strings to avoid AttributeError: 'int' has no attribute 'strip'
 			# Covers both direct-from-params path and enrichment fallback.
 			for row in doc.get("readings") or []:
 				if not row.get("value"):
 					mn = row.get("min_value") or 0
 					mx = row.get("max_value") or 0
 					row.value = f"{mn}-{mx}"
+				
+				# ERPNext v15 .validate() calls .strip() on reading_value/reading_1.
+				# Console placeholder resolution might turn them into ints. Cast to string.
+				if row.get("reading_1") is not None:
+					row.reading_1 = str(row.reading_1)
+				if row.get("reading_value") is not None:
+					row.reading_value = str(row.reading_value)
 
 		# Specialized logic for Stock Entry (Batch mapping, etc.)
 		if doc.doctype == "Stock Entry":
