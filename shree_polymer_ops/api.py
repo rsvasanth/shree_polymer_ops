@@ -202,6 +202,7 @@ class TransactionEngine:
 				"impacted_balances": balances,
 				"impacted_bundles": self._fetch_impacted_bundles(),
 				"impacted_clips": self.impacted_clips,
+				"impacted_qi": self._fetch_impacted_qi(),
 				"generated_barcodes": self._get_generated_barcodes(),
 				"sync_error": sync_error,
 				"warnings": self._get_frappe_messages(),
@@ -1459,6 +1460,14 @@ class TransactionEngine:
 			})
 		return balances
 	
+	def _fetch_impacted_qi(self) -> List[dict]:
+		"""Extract all Quality Inspection records created/updated in the transaction."""
+		qi_records = []
+		for step_id, result in self.step_results.items():
+			if isinstance(result, dict) and result.get("doctype") == "Quality Inspection":
+				qi_records.append(result)
+		return qi_records
+
 	def _fetch_impacted_bundles(self) -> List[Dict[str, Any]]:
 		"""Return full Serial and Batch Bundle data with child entries."""
 		bundles = []
