@@ -14,7 +14,7 @@ import json
 import re
 import traceback as tb
 from typing import Dict, Any, List
-from frappe.utils import flt, get_link_to_form, now_datetime
+from frappe.utils import flt, get_link_to_form, now_datetime, now
 
 
 @frappe.whitelist()
@@ -1287,15 +1287,14 @@ class TransactionEngine:
 			qty = clip.get("qty") or 0
 			try:
 				# Direct SQL insert to bypass module checks
-				import frappe.utils
-				now = frappe.utils.now()
+				current_time = now()
 				name = frappe.generate_hash(length=10)
 				
 				frappe.db.sql("""
 					INSERT INTO `tabItem Clip Mapping` 
 					(name, creation, modified, modified_by, owner, docstatus, idx, compound, sheeting_clip, is_retired, spp_batch_number, qty)
 					VALUES (%s, %s, %s, %s, %s, 0, 0, %s, %s, 0, %s, %s)
-				""", (name, now, now, frappe.session.user, frappe.session.user, compound, clip_name, spp_batch_number, qty))
+				""", (name, current_time, current_time, frappe.session.user, frappe.session.user, compound, clip_name, spp_batch_number, qty))
 				
 				created += 1
 			except Exception as e:
