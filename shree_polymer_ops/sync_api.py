@@ -352,7 +352,8 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Employee": get_employees,
 		"User": get_users,
 		"Batch": get_batches,
-		"Sheeting Clip": get_sheeting_clips
+		"Sheeting Clip": get_sheeting_clips,
+		"Quality Inspection": get_rejected_quality_inspections
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
@@ -370,6 +371,10 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 	if "Quality Inspection Template" in result and result["Quality Inspection Template"]:
 		template_names = [t.name for t in result["Quality Inspection Template"]]
 		result["Quality Template Parameter"] = get_quality_template_params(template_names=template_names)
+		
+	if "Quality Inspection" in result and result["Quality Inspection"]:
+		qi_names = [q.name for q in result["Quality Inspection"]]
+		result["quality_inspection_readings"] = get_quality_inspection_readings(qi_names=qi_names)
 		
 	result["server_time"] = server_time
 	return result
@@ -630,6 +635,31 @@ def get_quality_template_params(last_sync_time=None, template_names=None):
 	return frappe.get_all("Item Quality Inspection Parameter", filters=filters, fields=[
 		"parent", "specification", "numeric", "min_value", "max_value", "value", "acceptance_formula", "modified"
 	])
+
+
+def get_rejected_quality_inspections(last_sync_time=None):
+	"""Get rejected QIs for deviation process."""
+	filters = {
+		"status": "Rejected",
+		"docstatus": 1,
+		"inspection_type": "In Process"
+	}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	
+	return frappe.get_all("Quality Inspection", filters=filters, fields=[
+		"name", "item_code", "batch_no", "sample_size", "status", "deviation_reason", "creation", "modified"
+	])
+
+def get_quality_inspection_readings(qi_names=None):
+	"""Get readings for specific QIs."""
+	if not qi_names:
+		return []
+	
+	return frappe.get_all("Quality Inspection Reading", 
+		filters={"parent": ["in", qi_names]},
+		fields=["parent", "specification", "min_value", "max_value", "reading_1", "status"]
+	)
 
 
 def get_batch_settings():

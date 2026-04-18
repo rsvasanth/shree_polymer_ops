@@ -1876,3 +1876,76 @@ def submit_cut_bit_transfer(payload):
 		frappe.db.rollback()
 		frappe.log_error(title="submit_cut_bit_transfer error", message=frappe.get_traceback())
 		return {"status": "Failed", "message": str(e)}
+
+
+@frappe.whitelist()
+def get_rejected_compound_inspections():
+	"""
+	Fetches rejected compound Quality Inspections that are still located in 
+	the Compound Inspection Warehouse, along with their parameters.
+	"""
+	try:
+		# Fetch latest rejected QIs
+		rejected_qis = frappe.db.sql("""
+			SELECT 
+				name as qi_name,
+				item_code,
+				batch_no,
+				sample_size as qty,
+				status,
+				deviation_reason,
+				creation
+			FROM `tabQuality Inspection` qi
+			WHERE status = 'Rejected' 
+			  AND docstatus = 1
+			  AND inspection_type = 'In Process'
+			  AND NOT EXISTS (
+				  SELECT 1 FROM `tabQuality Inspection` qi2
+				  WHERE qi2.batch_no = qi.batch_no 
+				    AND qi2.docstatus = 1
+				    AND qi2.creation > qi.creation
+			  )
+			ORDER BY creation DESC
+		""", as_dict=1)
+
+		if not rejected_qis:
+			return {"status": "Success", "data": []}
+
+		valid_qis = []
+		for qi in rejected_qis:
+			# Verify the batch is still in Compound Inspection - SPP in Ops
+			stock_bin = frappe.db.get_value(
+				"Bin",
+				{"batch_no": qi.batch_no, "warehouse": "Compound Inspection - SPP", "actual_qty": (">", 0), "item_code": qi.item_code},
+				["actual_qty"],
+				as_dict=True
+			)
+			if not stock_bin:
+				continue
+				
+			readings = frappe.db.get_all(
+				"Quality Inspection Reading", 
+				filters={"parent": qi.qi_name, "parenttype": "Quality Inspection"},
+				fields=["specification", "min_value", "max_value", "reading_1", "status"]
+			)
+			
+			compound_info = {
+				"item_code": qi.item_code,
+				"compound_ref": qi.item_code,
+				"batch_no": qi.batch_no,
+				"qty": stock_bin.actual_qty,
+				"available_qty": stock_bin.actual_qty,
+				"warehouse": "Compound Inspection - SPP",
+				"stock_id": qi.batch_no, # Return batch_no as stock_id since we check Bin directly
+				"qi_name": qi.qi_name,
+				"creation": qi.creation,
+				"readings": readings
+			}
+			valid_qis.append(compound_info)
+				
+		return {"status": "Success", "data": valid_qis}
+
+	except Exception as e:
+		frappe.log_error("get_rejected_compound_inspections failed", str(e))
+		return {"status": "Failed", "message": str(e)}
+
