@@ -213,6 +213,46 @@ class TestTransactionEngine(unittest.TestCase):
 		work_orders = frappe.get_all("Work Order", filters={"production_item": "TEST-MU-ITEM", "qty": 10})
 		self.assertEqual(len(work_orders), 0)
 
+	def test_create_bulk_clip_mappings(self):
+		"""Test that _create_bulk_clip_mappings executes without UnboundLocalError."""
+		# Ensure the table is dropped to test the existence check logic
+		if frappe.db.table_exists("Item Clip Mapping"):
+			frappe.db.sql("DROP TABLE `tabItem Clip Mapping`")
+			
+		payload = {
+			"context": {"console_id": "TEST_CLIP_MAPPING", "operator": "mes_user"},
+			"metadata": {
+				"process_name": "Clip Mapping Test"
+			},
+			"sequence": [
+				{
+					"step_id": "map_clips",
+					"action": "create_bulk_clip_mappings",
+					"params": {
+						"compound": "TEST-COMPOUND",
+						"spp_batch_number": "TEST-BATCH-001",
+						"clips": [
+							{"sheeting_clip": "CLIP001", "qty": 10.5},
+							{"sheeting_clip": "CLIP002", "qty": 5.0}
+						]
+					}
+				}
+			]
+		}
+		
+		result = process_transaction(json.dumps(payload))
+		
+		self.assertEqual(result["status"], "success")
+		self.assertIn("map_clips", result["results"])
+		self.assertEqual(result["results"]["map_clips"]["created"], 2)
+		
+		# Verify records in the database
+		mappings = frappe.db.get_all("Item Clip Mapping", filters={"spp_batch_number": "TEST-BATCH-001"}, fields=["sheeting_clip", "qty"])
+		self.assertEqual(len(mappings), 2)
+		clips_saved = [m.sheeting_clip for m in mappings]
+		self.assertIn("CLIP001", clips_saved)
+		self.assertIn("CLIP002", clips_saved)
+
 
 def create_test_fixtures():
 	"""Create a complete manufacturing setup for orchestration tests."""
