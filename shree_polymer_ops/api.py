@@ -541,8 +541,10 @@ class TransactionEngine:
 		- __submit (bool): If True, submit the doc after creation.
 		- __set_missing_values (bool): If True, call doc.set_missing_values().
 		- __run_methods (list): List of methods to run before/after insert.
+		- __attachments (list): List of file URLs to attach to the document.
 		"""
 		submit = params.pop('__submit', False)
+		attachments = params.pop('__attachments', [])
 		docstatus_in_params = params.pop('docstatus', 0)
 		if docstatus_in_params == 1:
 			submit = True
@@ -726,6 +728,10 @@ class TransactionEngine:
 		self._clear_legacy_stock_fields(doc)
 		self._save_with_retry(doc, action="insert")
 		
+		# Handle Attachments
+		if attachments:
+			self._attach_files_to_doc(doc, attachments)
+			
 		# Pre-submission methods
 		for method in run_methods:
 			if isinstance(method, str):
@@ -753,6 +759,37 @@ class TransactionEngine:
 		# 	self._handle_sheeting_post_submit(doc)
 			
 		return doc.as_dict()
+
+	def _attach_files_to_doc(self, doc, file_urls):
+		"""
+		Attach external file URLs to a recently created document.
+		Useful for linking shop-floor photos/PDFs uploaded via Console.
+		"""
+		if not file_urls:
+			return
+			
+		if isinstance(file_urls, str):
+			file_urls = [file_urls]
+			
+		for url in file_urls:
+			if not url: continue
+			
+			# Check if already attached
+			if frappe.db.exists("File", {"file_url": url, "attached_to_name": doc.name}):
+				continue
+				
+			try:
+				file_doc = frappe.get_doc({
+					"doctype": "File",
+					"file_url": url,
+					"file_name": url.split('/')[-1],
+					"attached_to_doctype": doc.doctype,
+					"attached_to_name": doc.name,
+					"is_private": 0
+				})
+				file_doc.insert(ignore_permissions=True)
+			except Exception as e:
+				frappe.log_error(title="TransactionEngine Attachment Failure", message=f"Failed to attach {url} to {doc.doctype} {doc.name}: {str(e)}")
 
 	def _track_impacted_keys(self, doc):
 		"""Extract item/warehouse/batch keys from any stock-affecting child table."""

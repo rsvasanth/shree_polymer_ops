@@ -253,6 +253,45 @@ class TestTransactionEngine(unittest.TestCase):
 		self.assertIn("CLIP001", clips_saved)
 		self.assertIn("CLIP002", clips_saved)
 
+	def test_create_doc_with_attachments(self):
+		"""Test that __attachments parameter creates File records linked to the doc."""
+		payload = {
+			"context": {"console_id": "TEST_ATTACH", "operator": "mes_user"},
+			"metadata": {
+				"process_name": "Attachment Test"
+			},
+			"sequence": [
+				{
+					"step_id": "create_todo",
+					"action": "create_doc",
+					"params": {
+						"doctype": "ToDo",
+						"description": "Attachment Test ToDo",
+						"__attachments": [
+							"/files/test_doc_1.pdf",
+							"/files/test_img_2.png"
+						]
+					}
+				}
+			]
+		}
+		
+		result = process_transaction(json.dumps(payload))
+		self.assertEqual(result["status"], "success")
+		
+		todo_name = result["results"]["create_todo"]["name"]
+		
+		# Verify File records
+		files = frappe.get_all("File", filters={
+			"attached_to_doctype": "ToDo",
+			"attached_to_name": todo_name
+		}, fields=["file_url"])
+		
+		self.assertEqual(len(files), 2)
+		urls = [f.file_url for f in files]
+		self.assertIn("/files/test_doc_1.pdf", urls)
+		self.assertIn("/files/test_img_2.png", urls)
+
 
 def create_test_fixtures():
 	"""Create a complete manufacturing setup for orchestration tests."""
@@ -262,101 +301,118 @@ def create_test_fixtures():
 	frappe.set_user("Administrator")
 	
 	# 1. Company
-	if not frappe.db.exists("Company", "Shree Polymer Products"):
-		frappe.get_doc({
-			"doctype": "Company",
-			"company_name": "Shree Polymer Products",
-			"abbr": "SPP",
-			"default_currency": "INR"
-		}).insert()
+	if frappe.db.exists("DocType", "Company"):
+		if not frappe.db.exists("Company", "Shree Polymer Products"):
+			frappe.get_doc({
+				"doctype": "Company",
+				"company_name": "Shree Polymer Products",
+				"abbr": "SPP",
+				"default_currency": "INR"
+			}).insert()
 	
 	# 2. Warehouses
-	for wh in ["Stores - SPP", "WIP - SPP", "Finished Goods - SPP"]:
-		if not frappe.db.exists("Warehouse", wh):
-			frappe.get_doc({
-				"doctype": "Warehouse",
-				"warehouse_name": wh,
-				"company": "Shree Polymer Products"
-			}).insert()
+	if frappe.db.exists("DocType", "Warehouse"):
+		for wh in ["Stores - SPP", "WIP - SPP", "Finished Goods - SPP"]:
+			if not frappe.db.exists("Warehouse", wh):
+				frappe.get_doc({
+					"doctype": "Warehouse",
+					"warehouse_name": wh,
+					"company": "Shree Polymer Products"
+				}).insert()
 			
 	# 3. Item Group
-	if not frappe.db.exists("Item Group", "Products"):
-		frappe.get_doc({
-			"doctype": "Item Group",
-			"item_group_name": "Products",
-			"is_group": 0,
-			"parent_item_group": "All Item Groups"
-		}).insert()
+	if frappe.db.exists("DocType", "Item Group"):
+		if not frappe.db.exists("Item Group", "Products"):
+			frappe.get_doc({
+				"doctype": "Item Group",
+				"item_group_name": "Products",
+				"is_group": 0,
+				"parent_item_group": "All Item Groups"
+			}).insert()
 		
 	# 4. Raw Material Item
-	if not frappe.db.exists("Item", "TEST-RM-ITEM"):
-		frappe.get_doc({
-			"doctype": "Item",
-			"item_code": "TEST-RM-ITEM",
-			"item_name": "Test Raw Material",
-			"stock_uom": "Kg",
-			"item_group": "Products",
-			"is_stock_item": 1,
-			"valuation_rate": 10.0,
-			"standard_rate": 10.0,
-			"gst_hsn_code": "999900"
-		}).insert()
+	if frappe.db.exists("DocType", "Item"):
+		if not frappe.db.exists("Item", "TEST-RM-ITEM"):
+			frappe.get_doc({
+				"doctype": "Item",
+				"item_code": "TEST-RM-ITEM",
+				"item_name": "Test Raw Material",
+				"stock_uom": "Kg",
+				"item_group": "Products",
+				"is_stock_item": 1,
+				"valuation_rate": 10.0,
+				"standard_rate": 10.0,
+				"gst_hsn_code": "999900"
+			}).insert()
 		
 	# 5. Finished Good Item
-	if not frappe.db.exists("Item", "TEST-MU-ITEM"):
-		frappe.get_doc({
-			"doctype": "Item",
-			"item_code": "TEST-MU-ITEM",
-			"item_name": "Test Manufacturing Item",
-			"stock_uom": "Nos",
-			"item_group": "Products",
-			"is_stock_item": 1,
-			"standard_rate": 100.0,
-			"gst_hsn_code": "999900"
-		}).insert()
+	if frappe.db.exists("DocType", "Item"):
+		if not frappe.db.exists("Item", "TEST-MU-ITEM"):
+			frappe.get_doc({
+				"doctype": "Item",
+				"item_code": "TEST-MU-ITEM",
+				"item_name": "Test Manufacturing Item",
+				"stock_uom": "Nos",
+				"item_group": "Products",
+				"is_stock_item": 1,
+				"standard_rate": 100.0,
+				"gst_hsn_code": "999900"
+			}).insert()
 		
-	# Force update rates if items already existed
-	frappe.db.set_value("Item", "TEST-RM-ITEM", "valuation_rate", 10.0)
-	frappe.db.set_value("Item", "TEST-RM-ITEM", "standard_rate", 10.0)
-	frappe.db.set_value("Item", "TEST-MU-ITEM", "valuation_rate", 100.0)
-	frappe.db.set_value("Item", "TEST-MU-ITEM", "standard_rate", 100.0)
+		# Force update rates if items already existed
+		frappe.db.set_value("Item", "TEST-RM-ITEM", "valuation_rate", 10.0)
+		frappe.db.set_value("Item", "TEST-RM-ITEM", "standard_rate", 10.0)
+		frappe.db.set_value("Item", "TEST-MU-ITEM", "valuation_rate", 100.0)
+		frappe.db.set_value("Item", "TEST-MU-ITEM", "standard_rate", 100.0)
 	
+	# 5.5 Operation
+	if frappe.db.exists("DocType", "Operation"):
+		if not frappe.db.exists("Operation", "Test Operation"):
+			frappe.get_doc({
+				"doctype": "Operation",
+				"operation": "Test Operation",
+				"name": "Test Operation"
+			}).insert()
+
 	# 6. Workstation
-	if not frappe.db.exists("Workstation", "TEST-WORKSTATION"):
-		frappe.get_doc({
-			"doctype": "Workstation",
-			"workstation_name": "TEST-WORKSTATION",
-			"production_capacity": 1,
-			"company": "Shree Polymer Products"
-		}).insert()
+	if frappe.db.exists("DocType", "Workstation"):
+		if not frappe.db.exists("Workstation", "TEST-WORKSTATION"):
+			frappe.get_doc({
+				"doctype": "Workstation",
+				"workstation_name": "TEST-WORKSTATION",
+				"name": "TEST-WORKSTATION",
+				"production_capacity": 1,
+				"company": "Shree Polymer Products"
+			}).insert()
 		
 	# 7. BOM
-	bom_name = frappe.db.get_value("BOM", {"item": "TEST-MU-ITEM", "is_active": 1})
-	if not bom_name:
-		bom = frappe.get_doc({
-			"doctype": "BOM",
-			"item": "TEST-MU-ITEM",
-			"is_default": 1,
-			"is_active": 1,
-			"quantity": 1,
-			"with_operations": 1,
-			"items": [{
-				"item_code": "TEST-RM-ITEM",
-				"qty": 2
-			}],
-			"operations": [{
-				"operation": "Test Operation",
-				"workstation": "TEST-WORKSTATION",
-				"time_in_mins": 60,
-				"operating_cost": 100
-			}]
-		}).insert()
-		bom.reload() # Reload to avoid TimestampMismatchError
-		bom.submit()
-		bom_name = bom.name
-		
-	# Store BOM name for use in tests
-	TestTransactionEngine.bom_name = bom_name
+	if frappe.db.exists("DocType", "BOM"):
+		bom_name = frappe.db.get_value("BOM", {"item": "TEST-MU-ITEM", "is_active": 1})
+		if not bom_name:
+			bom = frappe.get_doc({
+				"doctype": "BOM",
+				"item": "TEST-MU-ITEM",
+				"is_default": 1,
+				"is_active": 1,
+				"quantity": 1,
+				"with_operations": 1,
+				"items": [{
+					"item_code": "TEST-RM-ITEM",
+					"qty": 2
+				}],
+				"operations": [{
+					"operation": "Test Operation",
+					"workstation": "TEST-WORKSTATION",
+					"time_in_mins": 60,
+					"operating_cost": 100
+				}]
+			}).insert()
+			bom.reload() # Reload to avoid TimestampMismatchError
+			bom.submit()
+			bom_name = bom.name
+			
+		# Store BOM name for use in tests
+		TestTransactionEngine.bom_name = bom_name
 	
 	frappe.db.commit()
 	frappe.flags.test_transaction_fixtures_created = True
