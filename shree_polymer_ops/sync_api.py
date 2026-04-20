@@ -648,7 +648,8 @@ def get_rejected_quality_inspections(last_sync_time=None):
 		filters["modified"] = [">=", last_sync_time]
 	
 	return frappe.get_all("Quality Inspection", filters=filters, fields=[
-		"name", "item_code", "batch_no", "sample_size", "status", "deviation_reason", "creation", "modified"
+		"name", "item_code", "batch_no", "sample_size", "status", "deviation_reason", "creation", "modified",
+		"reference_type", "reference_name"
 	])
 
 def get_quality_inspection_readings(qi_names=None):

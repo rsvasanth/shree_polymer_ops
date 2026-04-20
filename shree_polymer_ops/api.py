@@ -101,6 +101,7 @@ class TransactionEngine:
 		self.impacted_keys = set() # Track (item_code, warehouse, batch_no)
 		self.impacted_bundles = set() # Track Serial and Batch Bundle names
 		self.impacted_clips = [] # Track Sheeting Clip Mappings created
+		self.impacted_bins = [] # Track Item Bin Mappings created
 		
 	def execute(self) -> Dict[str, Any]:
 		"""
@@ -201,7 +202,8 @@ class TransactionEngine:
 				"results": self.step_results,
 				"impacted_balances": balances,
 				"impacted_bundles": self._fetch_impacted_bundles(),
-				"impacted_clips": self.impacted_clips,
+				"impacted_clips": self.get_impacted_clips(),
+				"impacted_bins": self.get_impacted_bins(),
 				"impacted_qi": self._fetch_impacted_qi(),
 				"generated_barcodes": self._get_generated_barcodes(),
 				"sync_error": sync_error,
@@ -754,12 +756,59 @@ class TransactionEngine:
 			# Re-track after submit to catch any batch numbers generated during submission
 			self._track_impacted_keys(doc)
 			
-		# SHEETING: Post-submission for Sheeting Stock Entry
-		# DEPRECATED: Now handled by explicit 'create_bulk_clip_mappings' action in Console Template for better UX granularity.
-		# if doc.doctype == "Stock Entry" and doc.get("is_sheeting") and submit:
-		# 	self._handle_sheeting_post_submit(doc)
-			
 		return doc.as_dict()
+
+	def capture_impact(self, doc):
+		"""
+		Manually trigger impact capture for a document not created via execute().
+		Used by standalone whitelisted methods to gather data for console sync.
+		"""
+		if not doc:
+			return
+			
+		# 1. Track Stock Impact
+		self._track_impacted_keys(doc)
+		
+		# 2. Track Mapping Impact (Clips & Bins)
+		# Look for any mapping created or modified during this transaction that matches
+		# items and batches in this document.
+		batches = []
+		for item in doc.items:
+			if item.get("batch_no"):
+				batches.append(item.batch_no)
+			if item.get("spp_batch_number"):
+				batches.append(item.spp_batch_number)
+				
+		if batches:
+			# Clip Mappings
+			clips = frappe.get_all("Item Clip Mapping", 
+				filters={"spp_batch_number": ["in", batches], "modified": [">=", doc.creation]},
+				fields=["*"]
+			)
+			for c in clips:
+				if not any(dc["name"] == c.name for dc in self.impacted_clips):
+					self.impacted_clips.append(c)
+					
+			# Bin Mappings
+			bins = frappe.get_all("Item Bin Mapping", 
+				filters={"spp_batch_number": ["in", batches], "modified": [">=", doc.creation]},
+				fields=["*"]
+			)
+			for b in bins:
+				if not any(db["name"] == b.name for db in self.impacted_bins):
+					self.impacted_bins.append(b)
+
+	def get_impacted_balances(self):
+		"""Public wrapper for balance retrieval."""
+		return self._fetch_impacted_balances()
+
+	def get_impacted_clips(self):
+		"""Return all captured clip mappings."""
+		return self.impacted_clips
+
+	def get_impacted_bins(self):
+		"""Return all captured bin mappings."""
+		return self.impacted_bins
 
 	def _attach_files_to_doc(self, doc, file_urls):
 		"""
@@ -1411,17 +1460,21 @@ class TransactionEngine:
 			if batch_no:
 				# Try fetching from Batch master
 				batch_meta = frappe.get_meta("Batch")
-				batch_fields = []
+				batch_fields = ["expiry_date", "manufacturing_date"]
 				batch_barcode_field = next((f for f in ["barcode", "barcode_text", "mixed_barcode", "mix_barcode"] if batch_meta.has_field(f)), None)
 				if batch_barcode_field: batch_fields.append(batch_barcode_field)
 				batch_spp_field = next((f for f in ["spp_batch_no", "spp_batch_number", "custom_spp_batch_no"] if batch_meta.has_field(f)), None)
 				if batch_spp_field: batch_fields.append(batch_spp_field)
 				
-				if batch_fields:
-					batch_info = frappe.db.get_value("Batch", batch_no, batch_fields, as_dict=True)
-					if batch_info:
-						if not barcode and batch_barcode_field: barcode = batch_info.get(batch_barcode_field)
-						if not spp_batch_no and batch_spp_field: spp_batch_no = batch_info.get(batch_spp_field)
+				batch_data = frappe.db.get_value("Batch", batch_no, batch_fields, as_dict=True)
+				if batch_data:
+					if not barcode and batch_barcode_field: barcode = batch_data.get(batch_barcode_field)
+					if not spp_batch_no and batch_spp_field: spp_batch_no = batch_data.get(batch_spp_field)
+					batch_expiry = batch_data.get("expiry_date")
+					batch_mfg = batch_data.get("manufacturing_date")
+				else:
+					batch_expiry = None
+					batch_mfg = None
 				
 				# Final Fallback: Stock Entry Detail lookup
 				# v15 Compatibility: Join with Bundles to find the record even if batch_no is NULL on the row
@@ -1439,6 +1492,9 @@ class TransactionEngine:
 					if sed_info:
 						if not barcode: barcode = sed_info[0].get('mix_barcode')
 						if not spp_batch_no: spp_batch_no = sed_info[0].get('spp_batch_number')
+			else:
+				batch_expiry = None
+				batch_mfg = None
 			
 			# Fetch current projected_qty and valuation_rate from Bin
 			bin_data = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, ["projected_qty", "valuation_rate"], as_dict=True) or {}
@@ -1449,6 +1505,8 @@ class TransactionEngine:
 				"batch_no": batch_no,
 				"spp_batch_no": spp_batch_no,
 				"barcode": barcode,
+				"batch_expiry": batch_expiry,
+				"batch_manufacturing_date": batch_mfg,
 				"actual_qty": flt(qty),
 				"available_qty": flt(qty),
 				"item_name": item_info.item_name if item_info else None,
@@ -1770,123 +1828,149 @@ def bulk_release_clips(barcodes=None):
 		return {"status": "Failed", "message": str(e)}
 
 @frappe.whitelist()
-def validate_cut_bit_clip(barcode):
+def validate_cut_bit_asset(barcode):
 	"""
-	Validates a clip barcode for Cut Bit Transfer.
-	Ensures it is occupied and has corresponding stock in Sheeting Warehouse.
+	Validates an asset barcode (Clip or Bin) for Cut Bit Transfer.
+	Ensures it is occupied and has corresponding stock in the appropriate warehouse.
 	"""
 	try:
-		# 1. Resolve Clip mapping
+		spp_settings = frappe.get_single("SPP Settings")
+		
+		# 1. Resolve Asset Mapping (Prefer Clip, fallback to Bin)
+		asset_type = "Clip"
+		mapping = None
+		asset_id = None
+		
+		# Check Sheeting Clips
 		clip_name = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
 		if not clip_name and frappe.db.exists("Sheeting Clip", barcode):
 			clip_name = barcode
 			
-		if not clip_name:
-			return {"status": "Failed", "message": _("Invalid Clip Barcode.")}
-			
-		mapping = frappe.get_all("Item Clip Mapping", 
-			filters={"sheeting_clip": clip_name, "is_retired": 0},
-			fields=["name", "compound", "spp_batch_number", "qty"],
-			limit=1
-		)
+		if clip_name:
+			mapping = frappe.db.get_all("Item Clip Mapping", 
+				filters={"sheeting_clip": clip_name, "is_retired": 0},
+				fields=["name", "compound as item_code", "spp_batch_number", "qty"],
+				limit=1
+			)
+			if mapping:
+				asset_id = clip_name
+				mapping = mapping[0]
 		
+		# Fallback to Blanking Bins
 		if not mapping:
-			return {"status": "Failed", "message": _("Clip {0} is not occupied.").format(clip_name)}
-		
-		mapping = mapping[0]
-		
-		# 2. Check actual stock in Sheeting Warehouse
-		# We need the native Batch No from the Mix Barcode (spp_batch_number)
+			bin_name = frappe.db.get_value("Asset", {"barcode_text": barcode}, "name")
+			if not bin_name and frappe.db.exists("Asset", barcode):
+				bin_name = barcode
+				
+			if bin_name:
+				mapping = frappe.db.get_all("Item Bin Mapping", 
+					filters={"blanking__bin": bin_name, "is_retired": 0},
+					fields=["name", "compound as item_code", "spp_batch_number", "qty"],
+					limit=1
+				)
+				if mapping:
+					asset_type = "Bin"
+					asset_id = bin_name
+					mapping = mapping[0]
+
+		if not mapping:
+			return {"status": "Failed", "message": _("Barcode {0} is not occupied or invalid.").format(barcode)}
+			
+		# 2. Resolve Source Warehouse
+		source_warehouse = spp_settings.default_sheeting_warehouse or "Sheeting - SPP"
+		if asset_type == "Bin":
+			# For Blanking Bins, the source is usually the Blanking floor (Unit-2)
+			source_warehouse = spp_settings.unit_2_warehouse or "Unit-2 - SPP"
+
+		# 3. Check actual stock in Native ERPNext
 		from shree_polymer_ops.sync_api import get_batch_for_barcode
-		batch_info = get_batch_for_barcode(mapping.spp_batch_number, mapping.compound)
+		batch_info = get_batch_for_barcode(mapping.spp_batch_number, mapping.item_code)
 		
 		if not batch_info or not batch_info.get("name"):
 			return {"status": "Failed", "message": _("Could not find native ERPNext batch for {0}").format(mapping.spp_batch_number)}
 			
-		# Check qty in Sheeting Warehouse
-		SHEETING_WH = "Sheeting - SPP"
 		actual_qty = frappe.db.get_value("Stock Ledger Entry", 
-			{"item_code": mapping.compound, "batch_no": batch_info["name"], "warehouse": SHEETING_WH},
+			{"item_code": mapping.item_code, "batch_no": batch_info["name"], "warehouse": source_warehouse},
 			"SUM(actual_qty)"
 		) or 0
 		
 		return {
 			"status": "Success",
-			"clip_name": clip_name,
+			"asset_type": asset_type,
+			"asset_id": asset_id,
 			"mapping_name": mapping.name,
-			"item_code": mapping.compound,
+			"item_code": mapping.item_code,
+			"item_name": frappe.db.get_value("Item", mapping.item_code, "item_name"),
 			"spp_batch_number": mapping.spp_batch_number,
 			"native_batch_no": batch_info["name"],
+			"source_warehouse": source_warehouse,
 			"available_qty": flt(actual_qty),
 			"uom": "Kg"
 		}
 	except Exception as e:
-		frappe.log_error(title="validate_cut_bit_clip error", message=frappe.get_traceback())
+		frappe.log_error(title="validate_cut_bit_asset error", message=frappe.get_traceback())
 		return {"status": "Failed", "message": str(e)}
 
 @frappe.whitelist()
 def submit_cut_bit_transfer(payload):
 	"""
-	Handles Cut Bit Transfer:
+	Handles Cut Bit Transfer (Polymorphic: Clip or Bin):
 	1. Creates a Repack Stock Entry (Source -> Cut Bit Warehouse).
-	2. Retires the Sheeting Clip.
+	2. Sets legacy-compatible mix_barcode (CB_ prefix).
+	3. Retires the source asset mapping (is_retired = 1).
 	"""
 	if isinstance(payload, str):
 		payload = json.loads(payload)
 		
-	item_code = payload.get("item_code")
-	source_batch = payload.get("native_batch_no")
-	qty = flt(payload.get("qty"))
-	clip_name = payload.get("clip_name")
-	
-	if not all([item_code, source_batch, qty, clip_name]):
-		return {"status": "Failed", "message": _("Missing required parameters for Cut Bit Transfer.")}
+	# Allow bulk items (standard Console pattern)
+	items_to_process = payload.get("items", [])
+	if not items_to_process:
+		# Fallback for single item integration tests
+		if all([payload.get("item_code"), payload.get("native_batch_no"), payload.get("qty")]):
+			items_to_process = [payload]
+
+	if not items_to_process:
+		return {"status": "Failed", "message": _("No items provided for transfer.")}
 		
 	try:
-		SHEETING_WH = "Sheeting - SPP"
-		CUTBIT_WH = "Cutbit - SPP"
+		spp_settings = frappe.get_single("SPP Settings")
+		CUTBIT_WH = spp_settings.default_cut_bit_warehouse or "Cutbit - SPP"
 		COMPANY = "Shree Polymer Products"
 		
-		# Allow bulk items or single item fallback
-		items_to_process = payload.get("items", [])
-		if not items_to_process and all([item_code, source_batch, qty]):
-			items_to_process = [{
-				"item_code": item_code,
-				"batch_no": source_batch,
-				"qty": qty,
-				"clip_name": clip_name
-			}]
-
-		if not items_to_process:
-			return {"status": "Failed", "message": _("No items provided for transfer.")}
-
-		# Creates a single Repack Stock Entry for all clips
+		# Creates a single Repack Stock Entry for all scanned assets
 		se = frappe.new_doc("Stock Entry")
 		se.purpose = "Repack"
 		se.stock_entry_type = "Repack"
 		se.company = COMPANY
 		
-		impacted_clips = []
+		impacted_mappings = []
+		impacted_clips = [] # To keep compatibility with console's expectation of 'impacted_clips'
+		
 		for it in items_to_process:
 			i_code = it.get("item_code")
-			s_batch = it.get("batch_no")
-			i_qty = flt(it.get("qty"))
-			c_name = it.get("clip_name")
+			s_batch = it.get("native_batch_no") or it.get("batch_no")
+			i_qty = flt(it.get("qty") or it.get("available_qty"))
+			m_name = it.get("mapping_name")
+			s_wh = it.get("source_warehouse")
+			a_id = it.get("asset_id") or it.get("clip_name")
 			
+			if not all([i_code, s_batch, i_qty, s_wh]):
+				frappe.throw(_("Incomplete item data for {0}").format(i_code))
+
 			# 1. Resolve/Create the Cutbit batch
 			cutbit_batch_id = f"Cutbit_{i_code}"
 			if not frappe.db.exists("Batch", cutbit_batch_id):
 				batch = frappe.get_doc({
 					"doctype": "Batch",
 					"batch_id": cutbit_batch_id,
-					"item_code": i_code
+					"item": i_code
 				})
 				batch.insert(ignore_permissions=True)
 			
 			# Row 1: Consume (Source)
 			se.append("items", {
 				"item_code": i_code,
-				"s_warehouse": SHEETING_WH,
+				"s_warehouse": s_wh,
 				"qty": i_qty,
 				"transfer_qty": i_qty,
 				"batch_no": s_batch,
@@ -1900,24 +1984,69 @@ def submit_cut_bit_transfer(payload):
 				"qty": i_qty,
 				"transfer_qty": i_qty,
 				"batch_no": cutbit_batch_id,
-				"is_finished_item": 1
+				"is_finished_item": 1,
+				"mix_barcode": f"CB_{i_code}" # Legacy bridge compatibility
 			})
 			
-			if c_name:
-				impacted_clips.append(c_name)
+			if m_name:
+				impacted_mappings.append(m_name)
+			if a_id:
+				impacted_clips.append(a_id)
 		
 		se.insert(ignore_permissions=True)
 		se.submit()
 		
-		# 3. Retire Clip Mappings
-		if impacted_clips:
-			frappe.db.sql(""" 
-				UPDATE `tabItem Clip Mapping` 
-				SET is_retired = 1 
-				WHERE sheeting_clip IN %s AND is_retired = 0 
-			""", (tuple(impacted_clips),))
+		# 3. Retire Asset Mappings
+		for mapping_name in impacted_mappings:
+			# Check both Clip and Bin tables since the mapping name is unique across types
+			if frappe.db.exists("Item Clip Mapping", mapping_name):
+				frappe.db.set_value("Item Clip Mapping", mapping_name, "is_retired", 1)
+			elif frappe.db.exists("Item Bin Mapping", mapping_name):
+				frappe.db.set_value("Item Bin Mapping", mapping_name, "is_retired", 1)
 		
 		frappe.db.commit()
+		
+		# Orchestrate impact for sync
+		from shree_polymer_ops.api import TransactionEngine
+		engine = TransactionEngine({})
+		engine.capture_impact(se)
+		
+		# Explicitly add retired mappings to the engine for sync
+		for m_name in impacted_mappings:
+			clip_map = frappe.get_all("Item Clip Mapping", filters={"name": m_name}, fields=["*"])
+			if clip_map:
+				engine.impacted_clips.append(clip_map[0])
+			else:
+				bin_map = frappe.get_all("Item Bin Mapping", filters={"name": m_name}, fields=["*"])
+				if bin_map:
+					engine.impacted_bins.append(bin_map[0])
+		
+		# 4. Synchronize with Legacy Bridge (Double-Hop Mirroring)
+		try:
+			from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
+			bridge_payload = {
+				"reference_id": se.name,
+				"operator": frappe.session.user,
+				"items": items_to_process,
+				# Default cut_bit_item to the first item processed (usually one item per batch)
+				"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
+			}
+			sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
+		except Exception as bridge_err:
+			frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
+
+		return {
+			"status": "Success",
+			"message": _("Cut Bit Transfer completed successfully."),
+			"reference_name": se.name,
+			"reference_doctype": "Stock Entry",
+			"impacted_balances": engine.get_impacted_balances(),
+			"impacted_clips": engine.get_impacted_clips(),
+			"impacted_bins": engine.get_impacted_bins()
+		}
+	except Exception as e:
+		frappe.log_error(title="submit_cut_bit_transfer error", message=frappe.get_traceback())
+		return {"status": "Failed", "message": str(e)}
 		
 		return {
 			"status": "Success",
