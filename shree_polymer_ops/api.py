@@ -1444,7 +1444,7 @@ class TransactionEngine:
 				
 			# Fetch metadata with field existence checks
 			item_meta = frappe.get_meta("Item")
-			item_fields = ["item_name", "item_group", "stock_uom", "has_batch_no"]
+			item_fields = ["item_name", "item_group", "stock_uom", "has_batch_no", "shelf_life_in_days"]
 			# Possible barcode fields on Item
 			item_barcode_field = next((f for f in ["barcode", "mixed_barcode", "mix_barcode", "custom_barcode"] if item_meta.has_field(f)), None)
 			if item_barcode_field: item_fields.append(item_barcode_field)
@@ -1475,6 +1475,13 @@ class TransactionEngine:
 				else:
 					batch_expiry = None
 					batch_mfg = None
+
+				# Fallback Expiry Calculation: 
+				# If Batch record is missing expiry, calculate it using Item shelf life
+				if not batch_expiry and item_info and item_info.get("shelf_life_in_days"):
+					from frappe.utils import add_to_date, nowdate
+					base_date = batch_mfg or nowdate()
+					batch_expiry = add_to_date(base_date, days=item_info.shelf_life_in_days)
 				
 				# Final Fallback: Stock Entry Detail lookup
 				# v15 Compatibility: Join with Bundles to find the record even if batch_no is NULL on the row
