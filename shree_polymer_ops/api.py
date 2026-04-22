@@ -1312,6 +1312,8 @@ class TransactionEngine:
 		"""Update an existing document and optionally submit it."""
 		doc = frappe.get_doc(params.get('doctype'), params.get('name'))
 		
+		attachments = params.pop('__attachments', [])
+		
 		# Filter out special parameters
 		values = {k: v for k, v in params.get('values', {}).items() if not k.startswith('__')}
 		doc.update(values)
@@ -1327,6 +1329,10 @@ class TransactionEngine:
 		self._save_with_retry(doc, action="save")
 		if params.get('__submit'):
 			self._save_with_retry(doc, action="submit")
+			
+		# Handle Attachments
+		if attachments:
+			self._attach_files_to_doc(doc, attachments)
 		
 		self._track_impacted_keys(doc)
 		return doc.as_dict()
@@ -1415,6 +1421,8 @@ class TransactionEngine:
 		balances = []
 		if not self.impacted_keys:
 			return balances
+		
+		# Processing impacted keys to fetch latest balances and metadata
 			
 		for item_code, warehouse, batch_no in self.impacted_keys:
 			# Get latest qty from Bin or Stock Ledger
@@ -1502,6 +1510,36 @@ class TransactionEngine:
 			else:
 				batch_expiry = None
 				batch_mfg = None
+				
+				# FIX: Even when batch_no is NULL, try to find the batch using Stock Entry Detail info
+				# This handles the case where impacted_keys has (item_code, warehouse, None) for 
+				# pre-existing stock, but we can still look up the Batch via spp_batch_number/mix_barcode
+				if item_info:
+					sed_batch_info = frappe.db.sql("""
+						SELECT sbe.batch_no, b.expiry_date, b.manufacturing_date
+						FROM `tabStock Entry Detail` sed
+						INNER JOIN `tabSerial and Batch Bundle` sbb ON sed.serial_and_batch_bundle = sbb.name
+						INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sbb.name
+						INNER JOIN `tabBatch` b ON b.name = sbe.batch_no
+						WHERE sed.item_code = %s 
+						  AND sed.t_warehouse = %s
+						  AND sbe.batch_no IS NOT NULL
+						  AND sed.docstatus = 1
+						ORDER BY sed.creation DESC LIMIT 1
+					""", (item_code, warehouse), as_dict=True)
+					
+					if sed_batch_info and sed_batch_info[0].get("batch_no"):
+						resolved_batch = sed_batch_info[0].get("batch_no")
+						batch_expiry = sed_batch_info[0].get("expiry_date")
+						batch_mfg = sed_batch_info[0].get("manufacturing_date")
+						
+						# Apply shelf_life fallback if expiry_date is still NULL
+						if not batch_expiry and item_info.get("shelf_life_in_days"):
+							from frappe.utils import add_to_date, nowdate
+							base_date = batch_mfg or nowdate()
+							batch_expiry = add_to_date(base_date, days=item_info.shelf_life_in_days)
+						
+						batch_no = resolved_batch
 			
 			# Fetch current projected_qty and valuation_rate from Bin
 			bin_data = frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, ["projected_qty", "valuation_rate"], as_dict=True) or {}

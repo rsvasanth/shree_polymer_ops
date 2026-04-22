@@ -11,6 +11,8 @@
   "batch_no",
   "mix_barcode",
   "spp_batch_number",
+  "batch_expiry",
+  "batch_manufacturing_date",
   "available_qty"
  ],
  "fields": [
@@ -41,6 +43,16 @@
    "fieldname": "spp_batch_number",
    "fieldtype": "Data",
    "label": "SPP Batch Number"
+  },
+  {
+   "fieldname": "batch_expiry",
+   "fieldtype": "Date",
+   "label": "Batch Expiry"
+  },
+  {
+   "fieldname": "batch_manufacturing_date",
+   "fieldtype": "Date",
+   "label": "Batch Manufacturing Date"
   },
   {
    "fieldname": "available_qty",

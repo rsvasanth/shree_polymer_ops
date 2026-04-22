@@ -921,7 +921,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				bin.projected_qty,
 				item.valuation_rate,
 				sbe.batch_no as batch_no,
-				batch.expiry_date as batch_expiry,
+				COALESCE(batch.expiry_date, DATE_ADD(batch.manufacturing_date, INTERVAL item.shelf_life_in_days DAY)) as batch_expiry,
 				batch.manufacturing_date as batch_manufacturing_date,
 				{spp_field} as spp_batch_no,
 				{barcode_field} as barcode,
@@ -955,7 +955,7 @@ def get_full_stock_snapshot(warehouse_filters=None, item_group_filters=None):
 				bin.projected_qty,
 				item.valuation_rate,
 				sle.batch_no as batch_no,
-				batch.expiry_date as batch_expiry,
+				COALESCE(batch.expiry_date, DATE_ADD(batch.manufacturing_date, INTERVAL item.shelf_life_in_days DAY)) as batch_expiry,
 				batch.manufacturing_date as batch_manufacturing_date,
 				{spp_field} as spp_batch_no,
 				{barcode_field} as barcode,
@@ -1093,6 +1093,8 @@ def get_stock_deltas(last_event_id=0, warehouse_filters=None):
 			mix_barcode as barcode,
 			mix_barcode,
 			spp_batch_number as spp_batch_no,
+			batch_expiry,
+			batch_manufacturing_date,
 			available_qty,
 			creation
 		FROM 
@@ -1636,8 +1638,8 @@ def get_smart_stock_snapshot(warehouse_filters=None, since_days=30, include_zero
 				record['available_qty'] = 0
 				record['projected_qty'] = 0
 				record['valuation_rate'] = 0
-				record['batch_expiry'] = None
-				record['batch_manufacturing_date'] = None
+				record['batch_expiry'] = record.get('batch_expiry')
+				record['batch_manufacturing_date'] = record.get('batch_manufacturing_date')
 				all_data.append(record)
 				existing_keys.add(key)
 				zero_stock_appended += 1
@@ -2144,6 +2146,27 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 			mix_barcode = mix_barcode or sed[0].get('mix_barcode')
 			spp_batch_number = spp_batch_number or sed[0].get('spp_batch_number')
 
+	# Fetch Batch dates for the event
+	batch_expiry, batch_mfg_date = None, None
+	if batch_no:
+		# Use get_all for more reliable multi-field retrieval
+		batch_data = frappe.get_all("Batch", 
+			filters={"name": batch_no}, 
+			fields=["expiry_date", "manufacturing_date"], 
+			limit=1
+		)
+		if batch_data:
+			batch_expiry = batch_data[0].expiry_date
+			batch_mfg_date = batch_data[0].manufacturing_date
+			
+			# Fallback if expiry is missing but we have mfg date + item shelf life
+			if not batch_expiry and batch_mfg_date:
+				shelf_life = frappe.db.get_value("Item", item_code, "shelf_life_in_days")
+				if shelf_life:
+					batch_expiry = frappe.utils.add_days(batch_mfg_date, shelf_life)
+		
+		frappe.logger().info(f"[STOCK_SYNC] Resolved metadata for {batch_no}: expiry={batch_expiry}, mfg={batch_mfg_date}")
+
 	# Append-only log entry
 	frappe.get_doc({
 		"doctype": "Stock Sync Event",
@@ -2152,6 +2175,8 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 		"batch_no": batch_no,
 		"mix_barcode": mix_barcode,
 		"spp_batch_number": spp_batch_number,
+		"batch_expiry": batch_expiry,
+		"batch_manufacturing_date": batch_mfg_date,
 		"available_qty": available_qty
 	}).insert(ignore_permissions=True)
 	frappe.db.commit()
