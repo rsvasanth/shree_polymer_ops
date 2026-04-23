@@ -821,25 +821,42 @@ class TransactionEngine:
 		if isinstance(file_urls, str):
 			file_urls = [file_urls]
 			
-		for url in file_urls:
-			if not url: continue
+		for url_or_data in file_urls:
+			if not url_or_data: continue
+			
+			file_url = None
+			file_name = None
+			base64_content = None
+			
+			if isinstance(url_or_data, dict):
+				file_name = url_or_data.get("file_name")
+				base64_content = url_or_data.get("content")
+			else:
+				file_url = url_or_data
+				file_name = url_or_data.split('/')[-1]
 			
 			# Check if already attached
-			if frappe.db.exists("File", {"file_url": url, "attached_to_name": doc.name}):
+			if file_url and frappe.db.exists("File", {"file_url": file_url, "attached_to_name": doc.name}):
 				continue
 				
 			try:
-				file_doc = frappe.get_doc({
-					"doctype": "File",
-					"file_url": url,
-					"file_name": url.split('/')[-1],
-					"attached_to_doctype": doc.doctype,
-					"attached_to_name": doc.name,
-					"is_private": 0
-				})
-				file_doc.insert(ignore_permissions=True)
+				if base64_content:
+					import base64
+					from frappe.utils.file_manager import save_file
+					# Use standard Frappe utility to save file from content
+					save_file(file_name, base64.b64decode(base64_content), doc.doctype, doc.name, is_private=0)
+				else:
+					file_doc = frappe.get_doc({
+						"doctype": "File",
+						"file_url": file_url,
+						"file_name": file_name,
+						"attached_to_doctype": doc.doctype,
+						"attached_to_name": doc.name,
+						"is_private": 0
+					})
+					file_doc.insert(ignore_permissions=True)
 			except Exception as e:
-				frappe.log_error(title="TransactionEngine Attachment Failure", message=f"Failed to attach {url} to {doc.doctype} {doc.name}: {str(e)}")
+				frappe.log_error(title="TransactionEngine Attachment Failure", message=f"Failed to attach {file_name} to {doc.doctype} {doc.name}: {str(e)}\n{frappe.get_traceback()}")
 
 	def _track_impacted_keys(self, doc):
 		"""Extract item/warehouse/batch keys from any stock-affecting child table."""
