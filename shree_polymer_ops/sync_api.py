@@ -1094,6 +1094,8 @@ def get_stock_deltas(last_event_id=0, warehouse_filters=None):
 			mix_barcode,
 			spp_batch_number as spp_batch_no,
 			available_qty,
+			actual_qty,
+			reserved_qty,
 			creation
 		FROM 
 			`tabStock Sync Event`
@@ -2152,6 +2154,8 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 		"batch_no": batch_no,
 		"mix_barcode": mix_barcode,
 		"spp_batch_number": spp_batch_number,
-		"available_qty": available_qty
+		"available_qty": available_qty,
+		"actual_qty": actual_qty,
+		"reserved_qty": reserved_qty
 	}).insert(ignore_permissions=True)
 	frappe.db.commit()

@@ -13,7 +13,9 @@
   "spp_batch_number",
   "batch_expiry",
   "batch_manufacturing_date",
-  "available_qty"
+  "available_qty",
+  "actual_qty",
+  "reserved_qty"
  ],
  "fields": [
   {
@@ -59,6 +61,16 @@
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "Available Qty"
+  },
+  {
+   "fieldname": "actual_qty",
+   "fieldtype": "Float",
+   "label": "Actual Qty"
+  },
+  {
+   "fieldname": "reserved_qty",
+   "fieldtype": "Float",
+   "label": "Reserved Qty"
   }
  ],
  "grid_page_length": 50,
