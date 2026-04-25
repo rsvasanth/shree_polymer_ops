@@ -661,6 +661,17 @@ class TransactionEngine:
 					or self.context.get("batch_no")
 				)
 
+			# Retest Reason & Additional Remarks mapping
+			remarks_val = qi_data.get("custom_additional_remarks") or ci_data.get("remarks")
+			if not doc.get("retest_reason"):
+				doc.retest_reason = qi_data.get("retest_reason") or ci_data.get("retest_reason")
+			
+			if not doc.get("custom_additional_remarks"):
+				doc.custom_additional_remarks = remarks_val
+			
+			if not doc.get("remarks"):
+				doc.remarks = remarks_val
+
 			# Auto-populate readings (only if not already set in params)
 			# IMPORTANT: If the console template resolver failed to expand the
 			# {{quality_inspection_data.readings}} token, it arrives as a literal
