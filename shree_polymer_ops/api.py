@@ -767,6 +767,10 @@ class TransactionEngine:
 			# Re-track after submit to catch any batch numbers generated during submission
 			self._track_impacted_keys(doc)
 			
+			# SHEETING: Post-submission for Sheeting Stock Entry
+			if doc.doctype == "Stock Entry" and doc.get("is_sheeting"):
+				self._handle_sheeting_post_submit(doc)
+			
 		return doc.as_dict()
 
 	def capture_impact(self, doc):
@@ -1007,7 +1011,9 @@ class TransactionEngine:
 		"""
 		Specialized logic for Sheeting transactions.
 		1. Validates selected clips are released.
-		2. Generates the next batch serial suffix (e.g., -1, -2).
+		2. Identifies the primary source batch (ignoring cut bits).
+		3. Generates the next batch serial suffix (e.g., -1, -2).
+		4. Aggregates quantity from all consumed items.
 		"""
 		# 1. Validate Clips
 		clips = doc.get("sheeting_clip")
@@ -1020,66 +1026,70 @@ class TransactionEngine:
 			if occupied:
 				frappe.throw(_("Sheeting Clip {0} is currently occupied by another batch.").format(clip.sheeting_clip))
 
-		# 2. Generate Suffix for the produced batch
-		# Find the consumed compound batch (source)
+		# 2. Identify Source Batch and Total Consumption
+		spp_settings = frappe.get_single("SPP Settings")
+		cutbit_wh = spp_settings.default_cut_bit_warehouse
+		
 		source_batch = None
 		source_item = None
+		total_consumed_qty = 0
+		
 		for item in doc.items:
 			s_wh = item.get("s_warehouse")
 			t_wh = item.get("t_warehouse")
-			# A strictly consumed item has s_warehouse set but NO t_warehouse
+			
+			# Case A: Consumed Item (Source)
 			if s_wh and not t_wh:
-				# BATCH NAMING FIX: If the source_batch is an internal ERPNext name (starts with C_),
-				# resolve it back to the short Mix Barcode for the sheeting suffix prefix.
-				actual_source_batch = item.get("batch_no")
-				source_batch = item.get("spp_batch_number") or actual_source_batch
-				source_item = item.get("item_code")
+				total_consumed_qty += flt(item.qty)
 				
-				if source_batch and source_batch.startswith("C_") and "/" in source_batch:
-					barcode_ref = frappe.db.get_value("Stock Entry Detail", {"batch_no": source_batch}, "mix_barcode")
-					if barcode_ref:
-						source_batch = barcode_ref
-				
-				# ROBUSTNESS: Ensure the batch exists (using the resolved Mix ID or original)
-				if source_batch and source_item:
-					self._ensure_batch_exists(source_item, source_batch)
-					# DO NOT overwrite item.batch_no here as it might be an internal name required for SE validation
-				break
+				# Identify PRIMARY batch (ignore items from Cutbit warehouse)
+				if s_wh != cutbit_wh and not source_batch:
+					actual_source_batch = item.get("batch_no")
+					source_batch = item.get("spp_batch_number") or actual_source_batch
+					source_item = item.get("item_code")
+					
+					# BATCH NAMING FIX: Resolve ERPNext internal batch to Mix Barcode if needed
+					if source_batch and source_batch.startswith("C_") and "/" in source_batch:
+						barcode_ref = frappe.db.get_value("Stock Entry Detail", {"batch_no": source_batch}, "mix_barcode")
+						if barcode_ref:
+							source_batch = barcode_ref
+					
+					if source_batch and source_item:
+						self._ensure_batch_exists(source_item, source_batch)
 		
 		if not source_batch:
-			# EXHAUSTIVE DIAGNOSTIC LOGGING
-			# Capture the state of all items to understand why identification is failing.
-			items_state = []
-			for it in doc.items:
-				items_state.append({
-					"idx": it.idx,
-					"item_code": it.item_code,
-					"s_warehouse": it.s_warehouse,
-					"t_warehouse": it.t_warehouse,
-					"batch_no": it.batch_no,
-					"spp_batch_number": it.get("spp_batch_number")
-				})
-			
-			frappe.log_error(
-				title="Sheeting Batch ID Failure", 
-				message=frappe.as_json({
-					"doc_purpose": doc.purpose,
-					"doc_type": doc.stock_entry_type,
-					"items": items_state
-				})
-			)
-			frappe.throw(_("No source compound batch found in the stock entry items."))
+			# Diagnostic logging
+			items_state = [{"idx": it.idx, "item": it.item_code, "s_wh": it.s_warehouse, "t_wh": it.t_warehouse} for it in doc.items]
+			frappe.log_error(title="Sheeting Source Identification Failure", message=frappe.as_json({"items": items_state}))
+			frappe.throw(_("No primary source compound batch found in the stock entry items."))
 
-		# Generate the suffix
+		# 3. Generate Suffix and Target Batch ID
 		suffix = self._generate_sheeting_serial(source_item, source_batch, clips)
 		target_batch_id = f"{source_batch}-{suffix}"
 
-		# Assign to produced item
+		# 4. Assign to Produced Item
+		produced_item_found = False
 		for item in doc.items:
 			if item.t_warehouse and not item.s_warehouse:
 				item.spp_batch_number = target_batch_id
+				item.qty = total_consumed_qty
+				item.transfer_qty = total_consumed_qty
 				# LEGACY ALIGNMENT: mix_barcode must be [ItemCode]_[MixID]
 				item.mix_barcode = f"{item.item_code}_{source_batch}"
+				
+				# Ensure Batch record exists in ERPNext for validation
+				if not frappe.db.exists("Batch", {"batch_id": item.spp_batch_number, "item": item.item_code}):
+					batch = frappe.get_doc({
+						"doctype": "Batch",
+						"batch_id": item.spp_batch_number,
+						"item": item.item_code
+					})
+					batch.insert(ignore_permissions=True)
+				produced_item_found = True
+		
+		if not produced_item_found:
+			frappe.throw(_("No produced item row found in the sheeting stock entry."))
+
 
 	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""
@@ -1169,26 +1179,23 @@ class TransactionEngine:
 		Returns the integer serial number (1, 2, ...).
 		"""
 		# Get latest serial
-		current_serial = frappe.db.get_value("Warming Batch Serial No", 
-			{"spp_batch_number": batch_no}, "MAX(serial_no)") or 0
+		current_serial = frappe.db.sql("""
+			SELECT MAX(serial_no) 
+			FROM `tabWarming Batch Serial No` 
+			WHERE spp_batch_number = %s
+		""", (batch_no,))[0][0] or 0
 		
 		new_serial = current_serial + 1
 		
 		# Create/Update Serial record
 		serial_doc = frappe.get_doc({
 			"doctype": "Warming Batch Serial No",
-			"posting_date": now_datetime().date(),
+			"posting_date": frappe.utils.nowdate(),
 			"compound": item_code,
 			"spp_batch_number": batch_no,
 			"serial_no": new_serial
 		})
 		
-		if clips:
-			for clip in clips:
-				serial_doc.append("sheeting_clips", {
-					"sheeting_clip": clip.sheeting_clip
-				})
-				
 		serial_doc.insert(ignore_permissions=True)
 		
 		return new_serial
@@ -1403,6 +1410,7 @@ class TransactionEngine:
 						qty DECIMAL(21, 9) DEFAULT 0
 					) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 				""")
+				
 				frappe.db.commit()
 		except Exception as e:
 			frappe.log_error("Failed to ensure Item Clip Mapping table exists", str(e))
@@ -1432,7 +1440,8 @@ class TransactionEngine:
 					message=str(e)
 				)
 
-		frappe.db.commit()
+		
+			frappe.db.commit()
 		return {"created": created, "total": len(clips)}
 
 
@@ -1683,6 +1692,7 @@ class TransactionEngine:
 					"item": item_code
 				})
 				batch.insert(ignore_permissions=True)
+				
 				frappe.db.commit()
 				frappe.logger().info(f"TransactionEngine: Created missing batch {batch_id} for item {item_code}")
 			except Exception as e:
@@ -1743,6 +1753,7 @@ class TransactionEngine:
 					break
 
 		self.log.save(ignore_permissions=True)
+		
 		frappe.db.commit()
 	
 	def _update_log_failed(self, error_message: str):
@@ -1751,6 +1762,7 @@ class TransactionEngine:
 		self.log.error_message = f"{error_message}\n\n{tb.format_exc()}"
 		self.log.retry_count = (self.log.retry_count or 0) + 1
 		self.log.save(ignore_permissions=True)
+		
 		frappe.db.commit()
 
 
@@ -1883,6 +1895,7 @@ def bulk_release_clips(barcodes=None):
 				""", (clip_name,))
 				impacted_clips.append(clip_name)
 		
+		
 		frappe.db.commit()
 		return {
 			"status": "Success",
@@ -2002,7 +2015,10 @@ def submit_cut_bit_transfer(payload):
 	try:
 		spp_settings = frappe.get_single("SPP Settings")
 		CUTBIT_WH = spp_settings.default_cut_bit_warehouse or "Cutbit - SPP"
-		COMPANY = "Shree Polymer Products"
+		COMPANY = spp_settings.get("default_company") or "Shree Polymer Products"
+		
+		if not frappe.db.exists("Company", COMPANY):
+			COMPANY = frappe.db.get_value("Company", {}, "name") # Fallback to first available company
 		
 		# Creates a single Repack Stock Entry for all scanned assets
 		se = frappe.new_doc("Stock Entry")
@@ -2060,7 +2076,9 @@ def submit_cut_bit_transfer(payload):
 			if a_id:
 				impacted_clips.append(a_id)
 		
-		se.insert(ignore_permissions=True)
+		# ERPNext v15: Calling submit() directly on a new doc is safer 
+		# for auto-generating Serial and Batch Bundles correctly.
+		se.company = COMPANY
 		se.submit()
 		
 		# 3. Retire Asset Mappings
@@ -2070,6 +2088,7 @@ def submit_cut_bit_transfer(payload):
 				frappe.db.set_value("Item Clip Mapping", mapping_name, "is_retired", 1)
 			elif frappe.db.exists("Item Bin Mapping", mapping_name):
 				frappe.db.set_value("Item Bin Mapping", mapping_name, "is_retired", 1)
+		
 		
 		frappe.db.commit()
 		
@@ -2089,18 +2108,19 @@ def submit_cut_bit_transfer(payload):
 					engine.impacted_bins.append(bin_map[0])
 		
 		# 4. Synchronize with Legacy Bridge (Double-Hop Mirroring)
-		try:
-			from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
-			bridge_payload = {
-				"reference_id": se.name,
-				"operator": frappe.session.user,
-				"items": items_to_process,
-				# Default cut_bit_item to the first item processed (usually one item per batch)
-				"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
-			}
-			sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
-		except Exception as bridge_err:
-			frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
+		
+			try:
+				from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
+				bridge_payload = {
+					"reference_id": se.name,
+					"operator": frappe.session.user,
+					"items": items_to_process,
+					# Default cut_bit_item to the first item processed (usually one item per batch)
+					"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
+				}
+				sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
+			except Exception as bridge_err:
+				frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
 
 		return {
 			"status": "Success",
