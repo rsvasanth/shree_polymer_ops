@@ -1196,6 +1196,12 @@ class TransactionEngine:
 			"serial_no": new_serial
 		})
 		
+		if clips:
+			for clip in clips:
+				serial_doc.append("sheeting_clips", {
+					"sheeting_clip": clip.sheeting_clip
+				})
+		
 		serial_doc.insert(ignore_permissions=True)
 		
 		return new_serial
