@@ -1027,23 +1027,26 @@ class TransactionEngine:
 				frappe.throw(_("Sheeting Clip {0} is currently occupied by another batch.").format(clip.sheeting_clip))
 
 		# 2. Identify Source Batch and Total Consumption
-		spp_settings = frappe.get_single("SPP Settings")
-		cutbit_wh = spp_settings.default_cut_bit_warehouse
-		
+		# Cut bit items are identified by warehouse name or CB_ spp_batch_number prefix.
+		# No SPP Settings dependency — warehouse name is the stable identifier.
+		CUTBIT_WH = "Cutbit - SPP"
+
 		source_batch = None
 		source_item = None
 		total_consumed_qty = 0
-		
+
 		for item in doc.items:
 			s_wh = item.get("s_warehouse")
 			t_wh = item.get("t_warehouse")
-			
+
 			# Case A: Consumed Item (Source)
 			if s_wh and not t_wh:
 				total_consumed_qty += flt(item.qty)
-				
-				# Identify PRIMARY batch (ignore items from Cutbit warehouse)
-				if s_wh != cutbit_wh and not source_batch:
+
+				# Identify PRIMARY batch — skip cut bit items (from Cutbit WH or CB_ barcode)
+				is_cut_bit = (s_wh == CUTBIT_WH) or \
+					(item.get("spp_batch_number") or "").upper().startswith("CB_")
+				if not is_cut_bit and not source_batch:
 					actual_source_batch = item.get("batch_no")
 					source_batch = item.get("spp_batch_number") or actual_source_batch
 					source_item = item.get("item_code")
