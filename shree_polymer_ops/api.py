@@ -1913,6 +1913,26 @@ def bulk_release_clips(barcodes=None):
 		frappe.log_error(title="bulk_release_clips error", message=frappe.get_traceback())
 		return {"status": "Failed", "message": str(e)}
 
+def _get_sabb_qty(item_code, batch_no, warehouse):
+	"""
+	Returns net qty for a batch in a warehouse using Serial and Batch Bundle (ERPNext v15).
+	SLE.batch_no is NULL in v15 — SABB is the authoritative source.
+	"""
+	result = frappe.db.sql("""
+		SELECT
+			SUM(CASE WHEN sabb.type_of_transaction = 'Inward'  THEN  sbe.qty ELSE 0 END) -
+			SUM(CASE WHEN sabb.type_of_transaction = 'Outward' THEN ABS(sbe.qty) ELSE 0 END)
+			AS net_qty
+		FROM `tabSerial and Batch Entry` sbe
+		JOIN `tabSerial and Batch Bundle` sabb ON sbe.parent = sabb.name
+		WHERE sabb.item_code = %s
+		  AND sbe.batch_no   = %s
+		  AND sabb.warehouse = %s
+		  AND sabb.docstatus = 1
+	""", (item_code, batch_no, warehouse))
+	return flt((result[0][0] if result else None) or 0)
+
+
 @frappe.whitelist()
 def validate_cut_bit_asset(barcode):
 	"""
@@ -1944,8 +1964,8 @@ def validate_cut_bit_asset(barcode):
 		
 		# Fallback to Blanking Bins
 		if not mapping:
-			bin_name = frappe.db.get_value("Asset", {"barcode_text": barcode}, "name")
-			if not bin_name and frappe.db.exists("Asset", barcode):
+			bin_name = frappe.db.get_value("Blanking Bin", {"barcode_text": barcode}, "name")
+			if not bin_name and frappe.db.exists("Blanking Bin", barcode):
 				bin_name = barcode
 				
 			if bin_name:
@@ -1971,14 +1991,13 @@ def validate_cut_bit_asset(barcode):
 		# 3. Check actual stock in Native ERPNext
 		from shree_polymer_ops.sync_api import get_batch_for_barcode
 		batch_info = get_batch_for_barcode(mapping.spp_batch_number, mapping.item_code)
-		
-		if not batch_info or not batch_info.get("name"):
+
+		if not batch_info or not batch_info.get("native_batch_no"):
 			return {"status": "Failed", "message": _("Could not find native ERPNext batch for {0}").format(mapping.spp_batch_number)}
-			
-		actual_qty = frappe.db.get_value("Stock Ledger Entry", 
-			{"item_code": mapping.item_code, "batch_no": batch_info["name"], "warehouse": source_warehouse},
-			"SUM(actual_qty)"
-		) or 0
+
+		# ERPNext v15 tracks batch qty in Serial and Batch Bundle, not SLE.batch_no
+		native_batch_no = batch_info["native_batch_no"]
+		actual_qty = _get_sabb_qty(mapping.item_code, native_batch_no, source_warehouse)
 		
 		return {
 			"status": "Success",
@@ -1988,7 +2007,7 @@ def validate_cut_bit_asset(barcode):
 			"item_code": mapping.item_code,
 			"item_name": frappe.db.get_value("Item", mapping.item_code, "item_name"),
 			"spp_batch_number": mapping.spp_batch_number,
-			"native_batch_no": batch_info["name"],
+			"native_batch_no": native_batch_no,
 			"source_warehouse": source_warehouse,
 			"available_qty": flt(actual_qty),
 			"uom": "Kg"
@@ -2056,35 +2075,55 @@ def submit_cut_bit_transfer(payload):
 				})
 				batch.insert(ignore_permissions=True)
 			
-			# Row 1: Consume (Source)
+			# Row 1: Consume (Source) — use_serial_batch_fields=1 locks the specific
+			# sheeting batch via legacy SLE mode, bypassing v15 SABB auto-selection.
 			se.append("items", {
 				"item_code": i_code,
 				"s_warehouse": s_wh,
 				"qty": i_qty,
 				"transfer_qty": i_qty,
 				"batch_no": s_batch,
+				"use_serial_batch_fields": 1,
 				"is_finished_item": 0
 			})
-			
-			# Row 2: Produce (Target)
+
+			# Row 2: Produce (Target) — same legacy mode so ERPNext uses our
+			# Cutbit_<item> batch directly instead of auto-generating a new one.
 			se.append("items", {
 				"item_code": i_code,
 				"t_warehouse": CUTBIT_WH,
 				"qty": i_qty,
 				"transfer_qty": i_qty,
 				"batch_no": cutbit_batch_id,
+				"use_serial_batch_fields": 1,
 				"is_finished_item": 1,
-				"mix_barcode": f"CB_{i_code}" # Legacy bridge compatibility
+				"mix_barcode": f"CB_{i_code}"
 			})
-			
+
 			if m_name:
 				impacted_mappings.append(m_name)
 			if a_id:
 				impacted_clips.append(a_id)
-		
-		# ERPNext v15: Calling submit() directly on a new doc is safer 
-		# for auto-generating Serial and Batch Bundles correctly.
+
+		# ERPNext v15: use_serial_batch_fields=1 on both rows uses the legacy
+		# SLE batch path, avoiding the insert→SABB→submit conflict entirely.
+		# If ERPNext still creates SABBs (site config), clear them before submit.
 		se.company = COMPANY
+		se.insert(ignore_permissions=True)
+		frappe.db.commit()
+		se.reload()
+
+		needs_clear = any(item.get("serial_and_batch_bundle") for item in se.items)
+		if needs_clear:
+			for item in se.items:
+				if item.get("serial_and_batch_bundle"):
+					frappe.db.set_value(
+						"Stock Entry Detail", item.name,
+						{"batch_no": None, "serial_no": None, "use_serial_batch_fields": 0},
+						update_modified=False
+					)
+			se.reload()
+
 		se.submit()
 		
 		# 3. Retire Asset Mappings
@@ -2114,19 +2153,17 @@ def submit_cut_bit_transfer(payload):
 					engine.impacted_bins.append(bin_map[0])
 		
 		# 4. Synchronize with Legacy Bridge (Double-Hop Mirroring)
-		
-			try:
-				from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
-				bridge_payload = {
-					"reference_id": se.name,
-					"operator": frappe.session.user,
-					"items": items_to_process,
-					# Default cut_bit_item to the first item processed (usually one item per batch)
-					"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
-				}
-				sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
-			except Exception as bridge_err:
-				frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
+		try:
+			from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
+			bridge_payload = {
+				"reference_id": se.name,
+				"operator": frappe.session.user,
+				"items": items_to_process,
+				"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
+			}
+			sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
+		except Exception as bridge_err:
+			frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
 
 		return {
 			"status": "Success",
@@ -2140,13 +2177,6 @@ def submit_cut_bit_transfer(payload):
 	except Exception as e:
 		frappe.log_error(title="submit_cut_bit_transfer error", message=frappe.get_traceback())
 		return {"status": "Failed", "message": str(e)}
-		
-		return {
-			"status": "Success",
-			"message": _("Cut Bit Transfer completed successfully."),
-			"stock_entry": se.name,
-			"impacted_clips": [clip_name]
-		}
 		
 	except Exception as e:
 		frappe.db.rollback()
