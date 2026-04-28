@@ -2130,11 +2130,13 @@ def submit_cut_bit_transfer(payload):
 		se.submit()
 		
 		# 3. Retire Asset Mappings
+		# Business rule: Sheeting Clips are retired at Blanking DC Entry (when their
+		# compound is fully consumed into a Blanking Bin), NOT here. Cut Bit Transfer
+		# only moves the physical trimmings/waste — the clip still holds the remaining
+		# compound for the next Blanking DC cycle. Only Blanking Bin mappings are
+		# retired immediately when their full cut bit content is transferred out.
 		for mapping_name in impacted_mappings:
-			# Check both Clip and Bin tables since the mapping name is unique across types
-			if frappe.db.exists("Item Clip Mapping", mapping_name):
-				frappe.db.set_value("Item Clip Mapping", mapping_name, "is_retired", 1)
-			elif frappe.db.exists("Item Bin Mapping", mapping_name):
+			if frappe.db.exists("Item Bin Mapping", mapping_name):
 				frappe.db.set_value("Item Bin Mapping", mapping_name, "is_retired", 1)
 		
 		
