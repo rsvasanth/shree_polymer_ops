@@ -21,23 +21,41 @@ from frappe.utils import flt, get_link_to_form, now_datetime, now
 def process_transaction(payload=None):
 	"""
 	Main entry point for the Generic Transaction Engine.
-	
+
 	Args:
 		payload (str/dict): JSON payload containing context, sequence, and metadata
-		
+
 	Returns:
 		dict: Response with status, log_name, and results
 	"""
 	# Handle payload from either form_dict or request JSON body
 	if not payload:
 		payload = frappe.request.json.get('payload') if frappe.request.json else None
-	
+
 	if not payload:
 		frappe.throw("Payload is required")
-	
+
 	if isinstance(payload, str):
 		payload = json.loads(payload)
-	
+
+	# ── Process-specific routing ───────────────────────────────────────────────
+	# Some processes have dedicated handlers with business logic the generic
+	# TransactionEngine cannot replicate (e.g. batch auto-creation, SABB handling,
+	# asset retirement).  Route them BEFORE building the engine so they use the
+	# proven, fully-featured implementation.
+	#
+	# run_legacy_sync=False: the Console architecture calls Legacy Bridge
+	# independently via execute_submission_step.  The dedicated handler must not
+	# make a second Legacy call, or Legacy will receive a duplicate transaction.
+	context = payload.get("context", payload)
+	process_code = (
+		context.get("metadata", {}).get("process_code")
+		or payload.get("metadata", {}).get("process_code")
+	)
+
+	if process_code == "CUT_BIT_TRANSFER":
+		return submit_cut_bit_transfer(context, run_legacy_sync=False)
+
 	try:
 		engine = TransactionEngine(payload)
 		return engine.execute()
@@ -2020,12 +2038,19 @@ def validate_cut_bit_asset(barcode):
 		return {"status": "Failed", "message": str(e)}
 
 @frappe.whitelist()
-def submit_cut_bit_transfer(payload):
+def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 	"""
 	Handles Cut Bit Transfer (Polymorphic: Clip or Bin):
 	1. Creates a Repack Stock Entry (Source -> Cut Bit Warehouse).
 	2. Sets legacy-compatible mix_barcode (CB_ prefix).
 	3. Retires the source asset mapping (is_retired = 1).
+
+	Args:
+		payload: items + metadata dict (or JSON string).
+		run_legacy_sync: When True (default, direct call) this function also
+		    calls the Legacy Bridge.  Set False when invoked from
+		    process_transaction so the Console's execute_submission_step
+		    handles the Legacy step independently (prevents duplicate sync).
 	"""
 	if isinstance(payload, str):
 		payload = json.loads(payload)
@@ -2158,17 +2183,20 @@ def submit_cut_bit_transfer(payload):
 					engine.impacted_bins.append(bin_map[0])
 		
 		# 4. Synchronize with Legacy Bridge (Double-Hop Mirroring)
-		try:
-			from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
-			bridge_payload = {
-				"reference_id": se.name,
-				"operator": frappe.session.user,
-				"items": items_to_process,
-				"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
-			}
-			sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
-		except Exception as bridge_err:
-			frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
+		# Skipped when run_legacy_sync=False (Console architecture calls Legacy
+		# Bridge independently via execute_submission_step to avoid duplicates).
+		if run_legacy_sync:
+			try:
+				from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
+				bridge_payload = {
+					"reference_id": se.name,
+					"operator": frappe.session.user,
+					"items": items_to_process,
+					"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
+				}
+				sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
+			except Exception as bridge_err:
+				frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
 
 		return {
 			"status": "Success",
