@@ -55,6 +55,9 @@ def process_transaction(payload=None):
 
 	if process_code == "CUT_BIT_TRANSFER":
 		return submit_cut_bit_transfer(context, run_legacy_sync=False)
+	elif process_code == "BULK_CLIP_RELEASE":
+		clips = context.get("release_data", {}).get("clips") or []
+		return bulk_release_clips(barcodes=clips)
 
 	try:
 		engine = TransactionEngine(payload)
@@ -545,7 +548,6 @@ class TransactionEngine:
 			"get_doc": self._get_doc,
 			"call_method": self._call_method,
 			"set_value": self._set_value,
-			"create_bulk_clip_mappings": self._create_bulk_clip_mappings
 		}
 		
 		handler = handlers.get(action)
@@ -1114,85 +1116,16 @@ class TransactionEngine:
 
 	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""
-		Creates multiple Item Clip Mapping records in one step.
-		Expected params:
-		- clips: List of clip dicts (sheeting_clip, qty)
-		- compound: Item Code
-		- spp_batch_number: Batch ID
+		DEPRECATED (BCR-1): mappings now written directly on Console site.
+		This handler is kept as a no-op to avoid breaking legacy process templates.
 		"""
-		clips = params.get("clips") or []
-		compound = params.get("compound")
-		spp_batch_number = params.get("spp_batch_number")
-		
-		# Validation
-		if not compound or not spp_batch_number:
-			frappe.throw(_("Compound and SPP Batch Number are required for clip mapping."))
-			
-		created_names = []
-		for clip_data in clips:
-			clip_name = clip_data.get("sheeting_clip")
-			qty = clip_data.get("qty")
-			
-			if not clip_name: continue
-			
-			# Check for existing active mapping
-			existing = frappe.db.get_value("Item Clip Mapping", 
-				{"sheeting_clip": clip_name, "is_retired": 0}, 
-				["name", "spp_batch_number"], as_dict=True)
-				
-			if existing:
-				# If it's already mapped to THIS batch, skip
-				if existing.spp_batch_number == spp_batch_number:
-					created_names.append(existing.name)
-					continue
-				else:
-					frappe.throw(_("Clip {0} is already active for batch {1}").format(clip_name, existing.spp_batch_number))
-			
-			mapping = frappe.get_doc({
-				"doctype": "Item Clip Mapping",
-				"compound": compound,
-				"sheeting_clip": clip_name,
-				"spp_batch_number": spp_batch_number,
-				"qty": qty,
-				"is_retired": 0
-			})
-			mapping.insert(ignore_permissions=True)
-			created_names.append(mapping.name)
-			self.impacted_clips.append(mapping.as_dict())
-			
-		return {"status": "Success", "mappings": created_names}
+		return {"status": "Success", "message": "Mappings skipped on Ops (native Console write active)"}
 
 	def _handle_sheeting_post_submit(self, doc):
 		"""
-		Post-submit logic for Sheeting.
-		Creates the Item Clip Mapping records to lock the clips.
+		DEPRECATED (BCR-1): mappings now written directly on Console site.
 		"""
-		# Get the produced batch ID
-		target_batch_id = None
-		target_item = None
-		total_qty = 0
-		for item in doc.items:
-			if item.t_warehouse and not item.s_warehouse:
-				target_batch_id = item.spp_batch_number
-				target_item = item.item_code
-				total_qty = item.qty
-				break
-		
-		if not target_batch_id:
-			return # Should not happen given pre-save checks
-			
-		# Create Mappings
-		for clip in doc.get("sheeting_clip"):
-			mapping = frappe.get_doc({
-				"doctype": "Item Clip Mapping",
-				"compound": target_item,
-				"sheeting_clip": clip.sheeting_clip,
-				"is_retired": 0,
-				"spp_batch_number": target_batch_id,
-				"qty": total_qty
-			})
-			mapping.insert(ignore_permissions=True)
-			self.impacted_clips.append(mapping.as_dict())
+		pass
 
 	def _generate_sheeting_serial(self, item_code, batch_no, clips=None):
 		"""
@@ -1405,71 +1338,6 @@ class TransactionEngine:
 		frappe.db.set_value(doctype, name, params.get('values', {}))
 		return frappe.get_doc(doctype, name).as_dict()
 
-	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
-		"""
-		Create Item Clip Mapping records for each tagged sheeting clip.
-		Uses direct SQL to bypass 'Module import failed' errors if DocType files are missing.
-		"""
-		clips = params.get("clips") or []
-		compound = params.get("compound")
-		spp_batch_number = params.get("spp_batch_number")
-
-		if not clips:
-			frappe.log_error(title="create_bulk_clip_mappings", message="No clips provided — skipping.")
-			return {"created": 0}
-
-		# Ensure table exists
-		try:
-			if not frappe.db.table_exists("Item Clip Mapping"):
-				frappe.db.sql("""
-					CREATE TABLE IF NOT EXISTS `tabItem Clip Mapping` (
-						name VARCHAR(255) PRIMARY KEY,
-						creation DATETIME(6),
-						modified DATETIME(6),
-						modified_by VARCHAR(255),
-						owner VARCHAR(255),
-						docstatus INT(1) DEFAULT 0,
-						idx INT(8) DEFAULT 0,
-						compound VARCHAR(255),
-						sheeting_clip VARCHAR(255),
-						is_retired INT(1) DEFAULT 0,
-						spp_batch_number VARCHAR(255),
-						qty DECIMAL(21, 9) DEFAULT 0
-					) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-				""")
-				
-				frappe.db.commit()
-		except Exception as e:
-			frappe.log_error("Failed to ensure Item Clip Mapping table exists", str(e))
-
-		created = 0
-		for clip in clips:
-			clip_name = clip.get("sheeting_clip") or clip.get("clip_no") or clip.get("name")
-			if not clip_name:
-				continue
-			
-			qty = clip.get("qty") or 0
-			try:
-				# Direct SQL insert to bypass module checks
-				current_time = now()
-				name = frappe.generate_hash(length=10)
-				
-				frappe.db.sql("""
-					INSERT INTO `tabItem Clip Mapping` 
-					(name, creation, modified, modified_by, owner, docstatus, idx, compound, sheeting_clip, is_retired, spp_batch_number, qty)
-					VALUES (%s, %s, %s, %s, %s, 0, 0, %s, %s, 0, %s, %s)
-				""", (name, current_time, current_time, frappe.session.user, frappe.session.user, compound, clip_name, spp_batch_number, qty))
-				
-				created += 1
-			except Exception as e:
-				frappe.log_error(
-					title=f"Clip Mapping (SQL) Failed: {clip_name}",
-					message=str(e)
-				)
-
-		
-			frappe.db.commit()
-		return {"created": created, "total": len(clips)}
 
 
 	def _cancel_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -2112,7 +1980,8 @@ def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 				"transfer_qty": i_qty,
 				"batch_no": s_batch,
 				"use_serial_batch_fields": 1,
-				"is_finished_item": 0
+				"is_finished_item": 0,
+				"allow_zero_valuation_rate": 1
 			})
 
 			# Row 2: Produce (Target) — same legacy mode so ERPNext uses our
@@ -2125,7 +1994,8 @@ def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 				"batch_no": cutbit_batch_id,
 				"use_serial_batch_fields": 1,
 				"is_finished_item": 1,
-				"mix_barcode": f"CB_{i_code}"
+				"mix_barcode": f"CB_{i_code}",
+				"allow_zero_valuation_rate": 1
 			})
 
 			if m_name:
