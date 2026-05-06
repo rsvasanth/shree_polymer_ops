@@ -353,6 +353,8 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"User": get_users,
 		"Batch": get_batches,
 		"Sheeting Clip": get_sheeting_clips,
+		"Blanking Bin": get_blanking_bins,
+		"Mould Specification": get_mould_specifications,
 		"Quality Inspection": get_rejected_quality_inspections
 	}
 
@@ -759,6 +761,47 @@ def get_employees(last_sync_time=None):
 		filters=filters,
 		fields=["name", "employee_name", "user_id", "designation", "branch", "department", "modified"]
 	)
+
+
+def get_blanking_bins(last_sync_time=None):
+	"""Get blanking bins with weight and barcode data."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	return frappe.get_all(
+		"Blanking Bin",
+		filters=filters,
+		fields=["name", "bin_code", "bin_weight", "barcode_text", "modified"]
+	)
+
+
+def get_mould_specifications(last_sync_time=None):
+	"""Get mould specifications with all technical production fields."""
+	fields = [
+		"name", "mould_ref", "compound_code", "spp_ref", "mould_status",
+		"noof_cavities", "no_of_piece", "no_of_cavity_per_blank",
+		"shell_weight", "pot_residue", "avg_blank_wtproduct_gms",
+		"wtpiece_avg_gms", "wtlift_avg_gms", "naming_id", "modified"
+	]
+	filters = {"docstatus": 1}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	
+	specs = frappe.get_all("Mould Specification", filters=filters, fields=fields)
+	
+	# Fetch child table records for each spec
+	for spec in specs:
+		spec["blank_specifications"] = frappe.get_all(
+			"Blank Specification",
+			filters={"parent": spec.name},
+			fields=[
+				"blank_type", "blank_width_mm", "blank_length_mm", "blank_thickness_mm",
+				"no_of_piece", "wtpiece_min_gms", "wtpiece_max_gms", "wtpiece_avg_gms",
+				"wtlift_min_gms", "wtlift_max_gms", "wtlift_avg_gms"
+			]
+		)
+	
+	return specs
 
 
 def _get_fields(doctype, fields):
