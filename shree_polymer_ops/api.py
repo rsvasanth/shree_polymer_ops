@@ -818,20 +818,20 @@ class TransactionEngine:
 			# Clip Mappings
 			clips = frappe.get_all("Item Clip Mapping", 
 				filters={"spp_batch_number": ["in", batches], "modified": [">=", doc.creation]},
-				fields=["*"]
+				fields=["name"]
 			)
 			for c in clips:
-				if not any(dc["name"] == c.name for dc in self.impacted_clips):
-					self.impacted_clips.append(c)
+				if c.name not in self.impacted_clips:
+					self.impacted_clips.append(c.name)
 					
 			# Bin Mappings
 			bins = frappe.get_all("Item Bin Mapping", 
 				filters={"spp_batch_number": ["in", batches], "modified": [">=", doc.creation]},
-				fields=["*"]
+				fields=["name"]
 			)
 			for b in bins:
-				if not any(db["name"] == b.name for db in self.impacted_bins):
-					self.impacted_bins.append(b)
+				if b.name not in self.impacted_bins:
+					self.impacted_bins.append(b.name)
 
 	def get_impacted_balances(self):
 		"""Public wrapper for balance retrieval."""
@@ -2044,13 +2044,10 @@ def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 		
 		# Explicitly add retired mappings to the engine for sync
 		for m_name in impacted_mappings:
-			clip_map = frappe.get_all("Item Clip Mapping", filters={"name": m_name}, fields=["*"])
-			if clip_map:
-				engine.impacted_clips.append(clip_map[0])
-			else:
-				bin_map = frappe.get_all("Item Bin Mapping", filters={"name": m_name}, fields=["*"])
-				if bin_map:
-					engine.impacted_bins.append(bin_map[0])
+			if frappe.db.exists("Item Clip Mapping", m_name):
+				engine.impacted_clips.append(m_name)
+			elif frappe.db.exists("Item Bin Mapping", m_name):
+				engine.impacted_bins.append(m_name)
 		
 		# 4. Synchronize with Legacy Bridge (Double-Hop Mirroring)
 		# Skipped when run_legacy_sync=False (Console architecture calls Legacy
