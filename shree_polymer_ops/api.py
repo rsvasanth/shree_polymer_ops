@@ -58,6 +58,8 @@ def process_transaction(payload=None):
 	elif process_code == "BULK_CLIP_RELEASE":
 		clips = context.get("release_data", {}).get("clips") or []
 		return bulk_release_clips(barcodes=clips)
+	elif process_code == "BLANKING_DC_ENTRY":
+		return submit_blanking_dc_entry(context)
 
 	try:
 		engine = TransactionEngine(payload)
@@ -1947,14 +1949,12 @@ def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 		se.stock_entry_type = "Repack"
 		se.company = COMPANY
 		
-		impacted_mappings = []
-		impacted_clips = [] # To keep compatibility with console's expectation of 'impacted_clips'
-		
+		impacted_clips = []
+
 		for it in items_to_process:
 			i_code = it.get("item_code")
 			s_batch = it.get("native_batch_no") or it.get("batch_no")
 			i_qty = flt(it.get("qty") or it.get("available_qty"))
-			m_name = it.get("mapping_name")
 			s_wh = it.get("source_warehouse")
 			a_id = it.get("asset_id") or it.get("clip_name")
 			
@@ -1998,8 +1998,6 @@ def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 				"allow_zero_valuation_rate": 1
 			})
 
-			if m_name:
-				impacted_mappings.append(m_name)
 			if a_id:
 				impacted_clips.append(a_id)
 
@@ -2023,33 +2021,14 @@ def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 			se.reload()
 
 		se.submit()
-		
-		# 3. Retire Asset Mappings
-		# Business rule: Sheeting Clips are retired at Blanking DC Entry (when their
-		# compound is fully consumed into a Blanking Bin), NOT here. Cut Bit Transfer
-		# only moves the physical trimmings/waste — the clip still holds the remaining
-		# compound for the next Blanking DC cycle. Only Blanking Bin mappings are
-		# retired immediately when their full cut bit content is transferred out.
-		for mapping_name in impacted_mappings:
-			if frappe.db.exists("Item Bin Mapping", mapping_name):
-				frappe.db.set_value("Item Bin Mapping", mapping_name, "is_retired", 1)
-		
-		
 		frappe.db.commit()
-		
+
 		# Orchestrate impact for sync
 		from shree_polymer_ops.api import TransactionEngine
 		engine = TransactionEngine({})
 		engine.capture_impact(se)
-		
-		# Explicitly add retired mappings to the engine for sync
-		for m_name in impacted_mappings:
-			if frappe.db.exists("Item Clip Mapping", m_name):
-				engine.impacted_clips.append(m_name)
-			elif frappe.db.exists("Item Bin Mapping", m_name):
-				engine.impacted_bins.append(m_name)
-		
-		# 4. Synchronize with Legacy Bridge (Double-Hop Mirroring)
+
+		# 3. Synchronize with Legacy Bridge (Double-Hop Mirroring)
 		# Skipped when run_legacy_sync=False (Console architecture calls Legacy
 		# Bridge independently via execute_submission_step to avoid duplicates).
 		if run_legacy_sync:
@@ -2082,6 +2061,97 @@ def submit_cut_bit_transfer(payload, run_legacy_sync=True):
 		frappe.db.rollback()
 		frappe.log_error(title="submit_cut_bit_transfer error", message=frappe.get_traceback())
 		return {"status": "Failed", "message": str(e)}
+
+
+@frappe.whitelist()
+def submit_blanking_dc_entry(payload):
+	"""
+	Creates a Material Transfer Stock Entry for Blanking DC Entry.
+
+	Flow: Cut Bit WH → PreForming (Blanking) WH.
+	The compound arrives in Cut Bit WH with batch CB_{compound}_{spp_batch} (created by CBT).
+	BDC moves net_weight of each item from Cut Bit WH into the Blanking warehouse.
+
+	Args:
+		payload: items[] each carrying:
+		  compound, spp_batch_number, net_weight,
+		  (optionally) bin_code, item_to_produce
+	"""
+	if isinstance(payload, str):
+		import json as _json
+		payload = _json.loads(payload)
+
+	ctx = payload.get("context", payload)
+	items = ctx.get("items", [])
+	if not items:
+		return {"status": "Failed", "message": _("No items provided for Blanking DC Entry.")}
+
+	try:
+		spp_settings = frappe.get_single("SPP Settings")
+		CUTBIT_WH = spp_settings.default_cut_bit_warehouse or "Cutbit - SPP"
+		BLANKING_WH = (
+			frappe.db.get_value("Warehouse", {"warehouse_name": "PreForming"}, "name")
+			or spp_settings.unit_2_warehouse
+			or "PreForming - SPP"
+		)
+		COMPANY = spp_settings.get("default_company") or frappe.db.get_value("Company", {}, "name")
+
+		se = frappe.new_doc("Stock Entry")
+		se.purpose = "Material Transfer"
+		se.stock_entry_type = "Material Transfer"
+		se.company = COMPANY
+
+		for it in items:
+			compound = it.get("compound") or it.get("item_code")
+			spp_batch = it.get("spp_batch_number", "")
+			net_weight = flt(it.get("net_weight") or it.get("qty"))
+
+			if not compound or not spp_batch or net_weight <= 0:
+				frappe.throw(_(
+					"Incomplete item data for {0}: compound={1}, batch={2}, qty={3}"
+				).format(it, compound, spp_batch, net_weight))
+
+			# The Cut Bit Transfer created batch CB_{compound}_{spp_batch} in Cut Bit WH
+			cutbit_batch = f"CB_{compound}_{spp_batch}"
+
+			# Source row — consume from Cut Bit WH
+			se.append("items", {
+				"item_code": compound,
+				"s_warehouse": CUTBIT_WH,
+				"qty": net_weight,
+				"transfer_qty": net_weight,
+				"batch_no": cutbit_batch,
+				"use_serial_batch_fields": 1,
+				"is_finished_item": 0,
+				"allow_zero_valuation_rate": 1,
+			})
+
+			# Target row — put into Blanking (PreForming) WH
+			se.append("items", {
+				"item_code": compound,
+				"t_warehouse": BLANKING_WH,
+				"qty": net_weight,
+				"transfer_qty": net_weight,
+				"batch_no": cutbit_batch,
+				"use_serial_batch_fields": 1,
+				"is_finished_item": 1,
+				"allow_zero_valuation_rate": 1,
+			})
+
+		se.insert(ignore_permissions=True)
+		se.submit()
+		frappe.db.commit()
+
+		return {
+			"status": "Success",
+			"message": _("Blanking DC Entry Stock Entry created."),
+			"reference_name": se.name,
+			"reference_doctype": "Stock Entry",
+		}
+
+	except Exception:
+		frappe.log_error(title="submit_blanking_dc_entry error", message=frappe.get_traceback())
+		return {"status": "Failed", "message": frappe.get_traceback().split("\n")[-2]}
 
 
 @frappe.whitelist()
