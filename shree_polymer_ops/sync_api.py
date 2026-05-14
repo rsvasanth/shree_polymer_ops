@@ -353,7 +353,10 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"User": get_users,
 		"Batch": get_batches,
 		"Sheeting Clip": get_sheeting_clips,
-		"Quality Inspection": get_rejected_quality_inspections
+		"Quality Inspection": get_rejected_quality_inspections,
+		"Shift Type": get_shift_types,
+		"Blanking Bin": get_blanking_bins,
+		"Mould Specification": get_mould_specifications
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
@@ -759,6 +762,69 @@ def get_employees(last_sync_time=None):
 		filters=filters,
 		fields=["name", "employee_name", "user_id", "designation", "branch", "department", "modified"]
 	)
+ 
+def get_shift_types(last_sync_time=None):
+	"""Get active shift types for synchronization."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	
+	# Attempt to get 'shift_series' if it exists as a custom field
+	fields = ["name", "start_time", "end_time", "modified"]
+	meta = frappe.get_meta("Shift Type")
+	if meta.has_field("shift_series"):
+		fields.append("shift_series")
+		
+	return frappe.get_all(
+		"Shift Type",
+		filters=filters,
+		fields=fields
+	)
+
+
+def get_blanking_bins(last_sync_time=None):
+	"""Get blanking bins for master data sync."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	
+	return frappe.get_all(
+		"Blanking Bin",
+		filters=filters,
+		fields=["name", "bin_code", "bin_weight", "modified"]
+	)
+
+
+def get_mould_specifications(last_sync_time=None):
+	"""Get mould specifications with child table and linked asset info for master data sync."""
+	filters = "1=1"
+	if last_sync_time:
+		filters = f"ms.modified >= '{last_sync_time}'"
+	
+	moulds = frappe.db.sql(f"""
+		SELECT 
+			ms.name, ms.naming_id, ms.mould_ref, ms.compound_code, ms.spp_ref,
+			ms.mould_status, ms.noof_cavities, ms.no_of_piece, ms.no_of_cavity_per_blank,
+			ms.shell_weight, ms.pot_residue, ms.avg_blank_wtproduct_gms,
+			ms.wtpiece_avg_gms, ms.wtlift_avg_gms, ms.modified,
+			a.item_code as asset_item_code, a.item_name as asset_item_name
+		FROM `tabMould Specification` ms
+		LEFT JOIN `tabAsset` a ON a.name = ms.mould_ref
+		WHERE {filters}
+	""", as_dict=True)
+	
+	for m in moulds:
+		m["blank_specifications"] = frappe.get_all(
+			"Blank Specification",
+			filters={"parent": m.name},
+			fields=[
+				"blank_type", "blank_width_mm", "blank_length_mm", "blank_thickness_mm",
+				"no_of_piece", "wtpiece_min_gms", "wtpiece_max_gms", "wtpiece_avg_gms",
+				"wtlift_min_gms", "wtlift_max_gms", "wtlift_avg_gms"
+			]
+		)
+		
+	return moulds
 
 
 def _get_fields(doctype, fields):
