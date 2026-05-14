@@ -804,7 +804,7 @@ def get_mould_specifications(last_sync_time=None):
 	moulds = frappe.db.sql(f"""
 		SELECT 
 			ms.name, ms.naming_id, ms.mould_ref, ms.compound_code, ms.spp_ref,
-			ms.mould_status, ms.noof_cavities, ms.no_of_piece, ms.no_of_cavity_per_blank,
+			ms.mould_status, ms.noof_cavities, ms.cure_time, ms.no_of_piece, ms.no_of_cavity_per_blank,
 			ms.shell_weight, ms.pot_residue, ms.avg_blank_wtproduct_gms,
 			ms.wtpiece_avg_gms, ms.wtlift_avg_gms, ms.modified,
 			a.item_code as asset_item_code, a.item_name as asset_item_name
