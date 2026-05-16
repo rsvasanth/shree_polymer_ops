@@ -1395,15 +1395,15 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 			item.item_name,
 			item.item_group,
 			sle.warehouse,
-			sle.batch_no,
-			SUM(sle.actual_qty) as actual_qty,
+			COALESCE(sbe.batch_no, sle.batch_no) as batch_no,
+			SUM(CASE WHEN sle.serial_and_batch_bundle IS NOT NULL AND sle.serial_and_batch_bundle != '' THEN sbe.qty ELSE sle.actual_qty END) as actual_qty,
 			CASE 
-				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, sle.batch_no DESC) = 1 
+				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, COALESCE(sbe.batch_no, sle.batch_no) DESC) = 1 
 				THEN COALESCE(bin.reserved_qty, 0) 
 				ELSE 0 
 			END as reserved_qty,
 			CASE 
-				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, sle.batch_no DESC) = 1 
+				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, COALESCE(sbe.batch_no, sle.batch_no) DESC) = 1 
 				THEN COALESCE(bin.projected_qty, 0) 
 				ELSE 0 
 			END as projected_qty,
@@ -1416,16 +1416,18 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 		INNER JOIN 
 			`tabItem` item ON sle.item_code = item.name
 		LEFT JOIN 
-			`tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
+			`tabSerial and Batch Entry` sbe ON sbe.parent = sle.serial_and_batch_bundle
+		LEFT JOIN 
+			`tabBatch` batch ON COALESCE(sbe.batch_no, sle.batch_no) = batch.name AND item.has_batch_no = 1
 		LEFT JOIN
 			`tabBin` bin ON bin.item_code = sle.item_code AND bin.warehouse = sle.warehouse
 		WHERE 
 			sle.item_code = %s
 			AND sle.warehouse = %s
 			AND sle.is_cancelled = 0
-			{"AND sle.batch_no = %s" if batch_no else ""}
+			{"AND COALESCE(sbe.batch_no, sle.batch_no) = %s" if batch_no else ""}
 		GROUP BY 
-			sle.item_code, sle.warehouse, sle.batch_no
+			sle.item_code, sle.warehouse, COALESCE(sbe.batch_no, sle.batch_no)
 		ORDER BY 
 			sle.item_code, sle.warehouse, batch.creation DESC
 	"""

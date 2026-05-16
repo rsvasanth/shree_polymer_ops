@@ -967,9 +967,11 @@ class TransactionEngine:
 							for b in b_batches:
 								if b: batches.add(b)
 				
-				# If still no batch, add None to represent the "No Batch"/Sum balance
+				# If still no batch, add None to represent the "No Batch"/Sum balance only for unbatched items
 				if not batches:
-					batches.add(None)
+					has_batch_no = frappe.db.get_value("Item", item_code, "has_batch_no")
+					if not has_batch_no:
+						batches.add(None)
 				
 				# Gather all possible warehouse fields from both child row and parent doc
 				warehouses = set()
