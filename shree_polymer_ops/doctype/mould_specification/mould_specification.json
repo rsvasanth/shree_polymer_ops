@@ -17,6 +17,11 @@
         "column_break_7",
         "mould_status",
         "noof_cavities",
+        "cure_time",
+        "low_pressure_setting",
+        "high_pressure_setting",
+        "top_plate_temp",
+        "bottom_plate_temp",
         "shell_weight",
         "pot_residue",
         "wtpiece_avg_gms",
@@ -58,6 +63,31 @@
             "fieldname": "noof_cavities",
             "fieldtype": "Data",
             "label": "No.Of Cavities"
+        },
+        {
+            "fieldname": "cure_time",
+            "fieldtype": "Int",
+            "label": "Cure Time (sec)"
+        },
+        {
+            "fieldname": "low_pressure_setting",
+            "fieldtype": "Data",
+            "label": "Low Pressure Setting"
+        },
+        {
+            "fieldname": "high_pressure_setting",
+            "fieldtype": "Data",
+            "label": "High Pressure Setting"
+        },
+        {
+            "fieldname": "top_plate_temp",
+            "fieldtype": "Data",
+            "label": "Top Plate Temp"
+        },
+        {
+            "fieldname": "bottom_plate_temp",
+            "fieldtype": "Data",
+            "label": "Bottom Plate Temp"
         },
         {
             "fieldname": "wtpiece_max_gms",

@@ -772,10 +772,8 @@ class TransactionEngine:
 				if row.get("reading_value") is not None:
 					row.reading_value = str(row.reading_value)
 
-		# Specialized logic for Stock Entry (Batch mapping, etc.)
+		# Specialized Log for Stock Entry structure before save
 		if doc.doctype == "Stock Entry":
-			self._process_stock_entry_pre_save(doc)
-			# Specialized Log for Stock Entry structure before save
 			frappe.log_error(
 				title="TransactionEngine Stock Entry Data",
 				message=frappe.as_json({
@@ -783,10 +781,6 @@ class TransactionEngine:
 					"items": [d.as_dict() for d in doc.items]
 				})
 			)
-		
-		# SHEETING: Pre-submission for Sheeting Stock Entry
-		if doc.doctype == "Stock Entry" and doc.get("is_sheeting"):
-			self._handle_sheeting_pre_save(doc)
 
 		if set_missing:
 			if doc.doctype == "Stock Entry":
@@ -822,9 +816,7 @@ class TransactionEngine:
 			# Re-track after submit to catch any batch numbers generated during submission
 			self._track_impacted_keys(doc)
 			
-			# SHEETING: Post-submission for Sheeting Stock Entry
-			if doc.doctype == "Stock Entry" and doc.get("is_sheeting"):
-				self._handle_sheeting_post_submit(doc)
+
 			
 		return doc.as_dict()
 
@@ -975,9 +967,11 @@ class TransactionEngine:
 							for b in b_batches:
 								if b: batches.add(b)
 				
-				# If still no batch, add None to represent the "No Batch"/Sum balance
+				# If still no batch, add None to represent the "No Batch"/Sum balance only for unbatched items
 				if not batches:
-					batches.add(None)
+					has_batch_no = frappe.db.get_value("Item", item_code, "has_batch_no")
+					if not has_batch_no:
+						batches.add(None)
 				
 				# Gather all possible warehouse fields from both child row and parent doc
 				warehouses = set()
@@ -995,158 +989,7 @@ class TransactionEngine:
 						if item_code and wh:
 							self.impacted_keys.add((item_code, wh, batch))
 
-	def _process_stock_entry_pre_save(self, doc):
-		"""
-		Apply project-specific batch mapping and identification for Stock Entry.
-		
-		For Consumed items (RM):
-		- If the provided batch_no is invalid for the item, tries to resolve the 
-		  correct ERPNext batch name using the mix_barcode or spp_batch_number.
-		- This is critical for Master Batches which obtain a new unique batch 
-		  name during their own production that differs from their mix barcode.
-		
-		For Produced items (FG):
-		- If item_group is Compound, generate a unique mix_barcode
-		- This barcode is used for Compound Inspection scanning
-		"""
-		try:
-			for item in doc.items:
-				# Identify if produced or consumed
-				is_produced = bool(item.get("t_warehouse") and not item.get("s_warehouse"))
-				is_consumed = bool(item.get("s_warehouse")) # True for both 'Material Issue' and 'Material Transfer'
-				
-				if is_produced:
-					# Produced items: Check if we need to generate mix_barcode for Compounds
-					item_group = frappe.db.get_value("Item", item.item_code, "item_group")
-					
-					if item_group == "Compound":
-						if item.get("mix_barcode"):
-							# Console-provided barcode — use it directly (no auto-generation)
-							item.spp_batch_number = item.mix_barcode
-						else:
-							# Fallback: Ops generates the barcode
-							generated_barcode = self._generate_mix_barcode(item.item_code)
-							item.mix_barcode = generated_barcode
-							item.spp_batch_number = generated_barcode
-							frappe.publish_realtime(
-								event="mix_barcode_generated",
-								message={"item": item.item_code, "barcode": generated_barcode},
-								after_commit=True
-							)
 
-					# Produced items MUST have self-generated batches in step 3. 
-					# We clear them to avoid v15 SABB conflicts.
-					item.batch_no = None
-					item.use_serial_batch_fields = 0
-				
-				if is_consumed:
-					# RM items: Validate and resolve batch
-					barcode = item.get("mix_barcode") or item.get("spp_batch_number")
-					current_batch = item.get("batch_no")
-					
-					# 1. If batch_no is missing or invalid for this item_code, resolve it
-					if not self._is_valid_batch(item.item_code, current_batch):
-						resolved = self._resolve_batch_from_barcode(item.item_code, barcode)
-						if resolved:
-							item.batch_no = resolved
-						elif self._is_valid_batch(item.item_code, barcode):
-							item.batch_no = barcode
-						else:
-							# No valid batch identifier found. 
-							# We clear it to let ERPNext fail with a clear msg if mandatory,
-							# or try to pick one automatically during set_missing_values.
-							item.batch_no = None
-							
-					if item.get("batch_no"):
-						item.use_serial_batch_fields = 1
-		except Exception as e:
-			frappe.log_error(title="TransactionEngine Stock Entry Pre-Save Error", message=str(e))
-
-	def _handle_sheeting_pre_save(self, doc):
-		"""
-		Specialized logic for Sheeting transactions.
-		1. Validates selected clips are released.
-		2. Identifies the primary source batch (ignoring cut bits).
-		3. Generates the next batch serial suffix (e.g., -1, -2).
-		4. Aggregates quantity from all consumed items.
-		"""
-		# 1. Validate Clips
-		clips = doc.get("sheeting_clip")
-		if not clips:
-			frappe.throw(_("At least one Sheeting Clip is required for the Sheeting Process."))
-		
-		for clip in clips:
-			occupied = frappe.db.get_value("Item Clip Mapping", 
-				{"sheeting_clip": clip.sheeting_clip, "is_retired": 0}, "name")
-			if occupied:
-				frappe.throw(_("Sheeting Clip {0} is currently occupied by another batch.").format(clip.sheeting_clip))
-
-		# 2. Identify Source Batch and Total Consumption
-		# Cut bit items are identified by warehouse name or CB_ spp_batch_number prefix.
-		# No SPP Settings dependency — warehouse name is the stable identifier.
-		CUTBIT_WH = "Cutbit - SPP"
-
-		source_batch = None
-		source_item = None
-		total_consumed_qty = 0
-
-		for item in doc.items:
-			s_wh = item.get("s_warehouse")
-			t_wh = item.get("t_warehouse")
-
-			# Case A: Consumed Item (Source)
-			if s_wh and not t_wh:
-				total_consumed_qty += flt(item.qty)
-
-				# Identify PRIMARY batch — skip cut bit items (from Cutbit WH or CB_ barcode)
-				is_cut_bit = (s_wh == CUTBIT_WH) or \
-					(item.get("spp_batch_number") or "").upper().startswith("CB_")
-				if not is_cut_bit and not source_batch:
-					actual_source_batch = item.get("batch_no")
-					source_batch = item.get("spp_batch_number") or actual_source_batch
-					source_item = item.get("item_code")
-					
-					# BATCH NAMING FIX: Resolve ERPNext internal batch to Mix Barcode if needed
-					if source_batch and source_batch.startswith("C_") and "/" in source_batch:
-						barcode_ref = frappe.db.get_value("Stock Entry Detail", {"batch_no": source_batch}, "mix_barcode")
-						if barcode_ref:
-							source_batch = barcode_ref
-					
-					if source_batch and source_item:
-						self._ensure_batch_exists(source_item, source_batch)
-		
-		if not source_batch:
-			# Diagnostic logging
-			items_state = [{"idx": it.idx, "item": it.item_code, "s_wh": it.s_warehouse, "t_wh": it.t_warehouse} for it in doc.items]
-			frappe.log_error(title="Sheeting Source Identification Failure", message=frappe.as_json({"items": items_state}))
-			frappe.throw(_("No primary source compound batch found in the stock entry items."))
-
-		# 3. Generate Suffix and Target Batch ID
-		suffix = self._generate_sheeting_serial(source_item, source_batch, clips)
-		target_batch_id = f"{source_batch}-{suffix}"
-
-		# 4. Assign to Produced Item
-		produced_item_found = False
-		for item in doc.items:
-			if item.t_warehouse and not item.s_warehouse:
-				item.spp_batch_number = target_batch_id
-				item.qty = total_consumed_qty
-				item.transfer_qty = total_consumed_qty
-				# LEGACY ALIGNMENT: mix_barcode must be [ItemCode]_[MixID]
-				item.mix_barcode = f"{item.item_code}_{source_batch}"
-				
-				# Ensure Batch record exists in ERPNext for validation
-				if not frappe.db.exists("Batch", {"batch_id": item.spp_batch_number, "item": item.item_code}):
-					batch = frappe.get_doc({
-						"doctype": "Batch",
-						"batch_id": item.spp_batch_number,
-						"item": item.item_code
-					})
-					batch.insert(ignore_permissions=True)
-				produced_item_found = True
-		
-		if not produced_item_found:
-			frappe.throw(_("No produced item row found in the sheeting stock entry."))
 
 
 	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1156,110 +999,7 @@ class TransactionEngine:
 		"""
 		return {"status": "Success", "message": "Mappings skipped on Ops (native Console write active)"}
 
-	def _handle_sheeting_post_submit(self, doc):
-		"""
-		DEPRECATED (BCR-1): mappings now written directly on Console site.
-		"""
-		pass
 
-	def _generate_sheeting_serial(self, item_code, batch_no, clips=None):
-		"""
-		Helper to fetch and increment the serial suffix for a batch.
-		Returns the integer serial number (1, 2, ...).
-		"""
-		# Get latest serial
-		current_serial = frappe.db.sql("""
-			SELECT MAX(serial_no) 
-			FROM `tabWarming Batch Serial No` 
-			WHERE spp_batch_number = %s
-		""", (batch_no,))[0][0] or 0
-		
-		new_serial = current_serial + 1
-		
-		# Create/Update Serial record
-		serial_doc = frappe.get_doc({
-			"doctype": "Warming Batch Serial No",
-			"posting_date": frappe.utils.nowdate(),
-			"compound": item_code,
-			"spp_batch_number": batch_no,
-			"serial_no": new_serial
-		})
-		
-		if clips:
-			for clip in clips:
-				serial_doc.append("sheeting_clips", {
-					"sheeting_clip": clip.sheeting_clip
-				})
-		
-		serial_doc.insert(ignore_permissions=True)
-		
-		return new_serial
-
-	def _is_valid_batch(self, item_code: str, batch_no: str) -> bool:
-		"""Check if a batch exists and belongs to the specified item."""
-		if not batch_no:
-			return False
-		return frappe.db.exists("Batch", {"name": batch_no, "item": item_code})
-
-	def _resolve_batch_from_barcode(self, item_code: str, barcode: str) -> str:
-		"""
-		Find the latest ERPNext batch name for an item based on its custom barcode.
-		Searches previous successful 'Manufacture' Stock Entries.
-		"""
-		if not barcode:
-			return None
-			
-		return frappe.db.get_value(
-			"Stock Entry Detail",
-			{
-				"item_code": item_code,
-				"mix_barcode": barcode,
-				"is_finished_item": 1,
-				"docstatus": 1
-			},
-			"batch_no",
-			order_by="creation desc"
-		)
-
-	def _generate_mix_barcode(self, item_code: str) -> str:
-		"""
-		Generate a unique mix barcode for compound items.
-		Format: C_YYMMDDXXX (e.g., C_260225001)
-		Or legacy format: C_YYMMDXNNN (e.g., C_26B17X14)
-		
-		This is used when a compound is produced - the generated barcode
-		becomes the identifier for the next Compound Inspection step.
-		"""
-		from datetime import datetime
-		from frappe.utils import cint
-		
-		today = datetime.now()
-		year_short = today.strftime("%y")  # 26
-		month_letter = chr(ord('A') + today.month - 1)  # A=Jan, B=Feb...
-		day = today.strftime("%d")  # 25
-		
-		# Get sequence number for today
-		seq_key = f"mix_barcode_{today.strftime('%Y%m%d')}"
-		seq = frappe.cache().get_value(seq_key) or 0
-		seq += 1
-		frappe.cache().set_value(seq_key, seq)
-		
-		# Generate两种格式
-		# Format 1: C_YYMMDDNNN (new)
-		new_format = f"C_{year_short}{today.strftime('%m%d')}{seq:03d}"
-		
-		# Format 2: C_YYMMDXNNN (legacy compatible)  
-		# Month: A=Jan, B=Feb... so 1=A, 2=B...
-		legacy_format = f"C_{year_short}{month_letter}{day}X{seq:03d}"
-		
-		# Check if item is Compound type
-		item_group = frappe.db.get_value("Item", item_code, "item_group")
-		
-		if item_group == "Compound":
-			# Return legacy format for Compounds (to match legacy inspection scanning)
-			return legacy_format
-		
-		return new_format
 
 	def _fix_missing_stock_entry_fields(self, doc):
 		"""
@@ -1905,7 +1645,6 @@ def _get_sabb_qty(item_code, batch_no, warehouse):
 	""", (item_code, batch_no, warehouse))
 	return flt((result[0][0] if result else None) or 0)
 
-@frappe.whitelist()
 @frappe.whitelist()
 def get_rejected_compound_inspections(params=None):
 	"""
