@@ -592,15 +592,33 @@ class TransactionEngine:
 		return handler(params)
 
 	def _create_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
-		"""
-		Create a new ERPNext document.
+		"""Create a new document with idempotency check."""
+		doctype = params.get('doctype')
 		
-		Special Params:
-		- __submit (bool): If True, submit the doc after creation.
-		- __set_missing_values (bool): If True, call doc.set_missing_values().
-		- __run_methods (list): List of methods to run before/after insert.
-		- __attachments (list): List of file URLs to attach to the document.
-		"""
+		# IDEMPOTENCY: Check if this record was already created via reference
+		# This prevents double-submission errors on sync retries
+		reference_id = params.get('referenceid') or params.get('reference_id')
+		remote_docname = params.get('remote_docname')
+		
+		existing_name = None
+		if reference_id:
+			existing_name = frappe.db.get_value(doctype, {"referenceid": reference_id}, "name")
+		elif remote_docname:
+			# For Work Orders, check by production_item + remote_docname
+			filters = {"remote_docname": remote_docname}
+			if params.get("production_item"):
+				filters["production_item"] = params.get("production_item")
+			existing_name = frappe.db.get_value(doctype, filters, "name")
+
+		if existing_name:
+			doc = frappe.get_doc(doctype, existing_name)
+			# If it exists, check if we need to submit it or just return it
+			submit_it = params.get('__submit') or params.get('docstatus') == 1
+			if submit_it and doc.docstatus == 0:
+				self._clear_legacy_stock_fields(doc)
+				self._save_with_retry(doc, action="submit")
+			return doc.as_dict()
+
 		submit = params.pop('__submit', False)
 		attachments = params.pop('__attachments', [])
 		docstatus_in_params = params.pop('docstatus', 0)
@@ -619,6 +637,10 @@ class TransactionEngine:
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
 		doc.docstatus = 0
+		
+		if doc.doctype == "Work Order":
+			if hasattr(doc, "set_work_order_operations"):
+				doc.set_work_order_operations()
 		
 		# RESILIENCE: Fix field mapping for Work Order referenceid
 		if doc.doctype == "Work Order":
@@ -1108,10 +1130,25 @@ class TransactionEngine:
 		return doc.as_dict()
 
 	def _set_value(self, params: Dict[str, Any]) -> Dict[str, Any]:
-		"""Set value directly in database for speed."""
-		doctype, name = params.get('doctype'), params.get('name')
+		"""Set value directly in database for speed. Supports filters or specific name."""
+		doctype = params.get('doctype')
+		name = params.get('name')
+		filters = params.get('filters')
+		
+		if not name and filters:
+			name = frappe.db.get_value(doctype, filters, "name")
+			
+		if not name:
+			frappe.throw(f"No {doctype} found matching {filters or name}")
+			
 		frappe.db.set_value(doctype, name, params.get('values', {}))
-		return frappe.get_doc(doctype, name).as_dict()
+		
+		# For Job Card, we also want to track impacted keys if needed
+		doc = frappe.get_doc(doctype, name)
+		if hasattr(self, '_track_impacted_keys'):
+			self._track_impacted_keys(doc)
+			
+		return doc.as_dict()
 
 
 
@@ -1337,6 +1374,10 @@ class TransactionEngine:
 			self._resolve_batch_identifiers(params)
 			
 		doc = frappe.get_doc(params)
+		if doctype == "Work Order":
+			if hasattr(doc, "set_work_order_operations"):
+				doc.set_work_order_operations()
+			
 		if self.is_dry_run:
 			return doc.as_dict()
 		doc.insert(ignore_permissions=True)

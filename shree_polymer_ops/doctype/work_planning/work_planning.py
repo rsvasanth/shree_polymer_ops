@@ -25,8 +25,7 @@ class WorkPlanning(Document):
 				item_array.append(each_item.item)
 				condt += f'"{each_item.item}",'
 			condt = condt[:-1]
-			# query = f"""  SELECT item,target_qty FROM `tabWork Plan Item Target` WHERE item IN ({condt}) AND target_qty != 0 """
-			query = f"""  SELECT item,target_qty FROM `tabWork Plan Item Target` WHERE item IN ({condt}) AND shift_type = "{self.shift_type}" AND target_qty != 0 """
+			query = f"""  SELECT item,target_qty FROM `tabWork Plan Item Target` WHERE item IN ({condt}) AND (shift_type = "{self.shift_type}" OR shift_type = "{self.shift_time}") AND target_qty != 0 """
 			result = frappe.db.sql(query,as_dict=1) 
 			unset_qty = result if result else []
 			unset_qtys = []
@@ -126,7 +125,7 @@ class WorkPlanning(Document):
 				actual_weight = flt(spp_settings.target_qty,3) * flt(list(filter(lambda x: x.get('item') == item.item,doc_info.qty_wt_item))[0].get('qty'),3)
 				wo = frappe.new_doc("Work Order")
 				wo.naming_series = "MFG-WO-.YYYY.-"
-				wo.company = "Shree Polymer Products"
+				wo.company = frappe.db.get_value("Warehouse", spp_settings.unit_2_warehouse, "company") or "Shree Polymer Products"
 				wo.fg_warehouse = spp_settings.unit_2_warehouse
 				wo.use_multi_level_bom = 0
 				wo.skip_transfer = 1
