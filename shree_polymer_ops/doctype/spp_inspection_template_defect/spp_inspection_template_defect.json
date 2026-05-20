@@ -1,0 +1,48 @@
+{
+ "actions": [],
+ "creation": "2026-05-20 11:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "defect_type",
+  "defect_label",
+  "display_order"
+ ],
+ "fields": [
+  {
+   "fieldname": "defect_type",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Defect Type",
+   "options": "SPP Defect Type",
+   "reqd": 1
+  },
+  {
+   "fieldname": "defect_label",
+   "fieldtype": "Data",
+   "fetch_from": "defect_type.defect_label",
+   "in_list_view": 1,
+   "label": "Defect Label",
+   "read_only": 1
+  },
+  {
+   "fieldname": "display_order",
+   "fieldtype": "Int",
+   "label": "Display Order",
+   "description": "Order in which this defect appears on the inspection screen. Lower = first."
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-05-20 11:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Shree Polymer Ops",
+ "name": "SPP Inspection Template Defect",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

@@ -346,6 +346,9 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Quality Parameter": get_quality_parameters,
 		"Quality Inspection Template": get_quality_templates,
 		"Quality Template Parameter": get_quality_template_params,
+		"SPP Defect Type": get_spp_defect_types,
+		"SPP Inspection Template": get_spp_inspection_templates,
+		"SPP Inspection Template Defect": get_spp_inspection_template_defects,
 		"Workstation": get_workstations,
 		"Operation": get_operations,
 		"BOM": get_boms,
@@ -374,7 +377,14 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 	if "Quality Inspection Template" in result and result["Quality Inspection Template"]:
 		template_names = [t.name for t in result["Quality Inspection Template"]]
 		result["Quality Template Parameter"] = get_quality_template_params(template_names=template_names)
-		
+
+	# SPP Inspection Template child fetch — mirror the Quality Template pattern
+	if "SPP Inspection Template" in result and result["SPP Inspection Template"]:
+		spp_template_names = [t.name for t in result["SPP Inspection Template"]]
+		result["SPP Inspection Template Defect"] = get_spp_inspection_template_defects(
+			template_names=spp_template_names
+		)
+
 	if "Quality Inspection" in result and result["Quality Inspection"]:
 		qi_names = [q.name for q in result["Quality Inspection"]]
 		result["quality_inspection_readings"] = get_quality_inspection_readings(qi_names=qi_names)
@@ -2227,3 +2237,71 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 		"reserved_qty": reserved_qty
 	}).insert(ignore_permissions=True)
 	frappe.db.commit()
+
+
+# ============================================================================
+# SPP Quality Control master sync endpoints (consumed by Console sync_handler)
+# ============================================================================
+
+@frappe.whitelist()
+def get_spp_defect_types(last_sync_time=None):
+	"""Fetch SPP Defect Type master — defect category list used by inspection screens.
+
+	Console writes these into `Console SPP Defect Type` (read-only cache).
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = (">=", last_sync_time)
+	return frappe.get_all(
+		"SPP Defect Type",
+		filters=filters,
+		fields=[
+			"name", "defect_code", "defect_label", "defect_alias",
+			"defect_category", "is_active", "description", "modified",
+		],
+	)
+
+
+@frappe.whitelist()
+def get_spp_inspection_templates(last_sync_time=None):
+	"""Fetch SPP Inspection Template parent rows.
+
+	Console writes these into `Console SPP Inspection Template`. Child rows
+	are pulled via get_spp_inspection_template_defects.
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = (">=", last_sync_time)
+	return frappe.get_all(
+		"SPP Inspection Template",
+		filters=filters,
+		fields=[
+			"name", "template_name", "inspection_type", "item_code", "is_active",
+			"is_default_for_inspection_type",
+			"id_target", "id_tolerance", "od_target", "od_tolerance",
+			"hardness_target", "thickness_target", "modified",
+		],
+	)
+
+
+@frappe.whitelist()
+def get_spp_inspection_template_defects(last_sync_time=None, template_names=None):
+	"""Fetch SPP Inspection Template Defect child rows.
+
+	When `template_names` is provided (the common case from delta sync), returns
+	only the children of those parents. Otherwise returns all rows modified since
+	`last_sync_time` (initial fetch / cold sync).
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = (">=", last_sync_time)
+	if template_names:
+		filters["parent"] = ["in", template_names]
+	return frappe.get_all(
+		"SPP Inspection Template Defect",
+		filters=filters,
+		fields=[
+			"name", "parent", "defect_type", "defect_label",
+			"display_order", "modified",
+		],
+	)
