@@ -1,0 +1,164 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "autoname": "field:template_name",
+ "creation": "2026-05-20 11:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "scope_section",
+  "template_name",
+  "inspection_type",
+  "item_code",
+  "column_break_scope",
+  "is_active",
+  "is_default_for_inspection_type",
+  "defects_section",
+  "defects",
+  "specs_section",
+  "id_target",
+  "id_tolerance",
+  "column_break_id",
+  "od_target",
+  "od_tolerance",
+  "column_break_od",
+  "hardness_target",
+  "thickness_target"
+ ],
+ "fields": [
+  {
+   "fieldname": "scope_section",
+   "fieldtype": "Section Break",
+   "label": "Scope"
+  },
+  {
+   "fieldname": "template_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Template Name",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "inspection_type",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Inspection Type",
+   "options": "Line Inspection\nPatrol Inspection\nLot Inspection\nIncoming Inspection\nFinal Visual Inspection",
+   "reqd": 1
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Item Code",
+   "options": "Item",
+   "description": "Optional. NULL = stage-default template (applies to all items of this inspection_type). Set = per-item override."
+  },
+  {
+   "fieldname": "column_break_scope",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "is_active",
+   "fieldtype": "Check",
+   "label": "Is Active",
+   "default": "1",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "is_default_for_inspection_type",
+   "fieldtype": "Check",
+   "label": "Is Default For Inspection Type",
+   "read_only": 1,
+   "description": "Auto-set: 1 if item_code is NULL (stage default), 0 if item-specific."
+  },
+  {
+   "fieldname": "defects_section",
+   "fieldtype": "Section Break",
+   "label": "Defect Set"
+  },
+  {
+   "fieldname": "defects",
+   "fieldtype": "Table",
+   "label": "Defects",
+   "options": "SPP Inspection Template Defect",
+   "reqd": 1
+  },
+  {
+   "fieldname": "specs_section",
+   "fieldtype": "Section Break",
+   "label": "Specifications (optional)",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "id_target",
+   "fieldtype": "Float",
+   "label": "ID Target"
+  },
+  {
+   "fieldname": "id_tolerance",
+   "fieldtype": "Float",
+   "label": "ID Tolerance (±)"
+  },
+  {
+   "fieldname": "column_break_id",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "od_target",
+   "fieldtype": "Float",
+   "label": "OD Target"
+  },
+  {
+   "fieldname": "od_tolerance",
+   "fieldtype": "Float",
+   "label": "OD Tolerance (±)"
+  },
+  {
+   "fieldname": "column_break_od",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "hardness_target",
+   "fieldtype": "Data",
+   "label": "Hardness Target",
+   "description": "e.g. \"Shore A 65\""
+  },
+  {
+   "fieldname": "thickness_target",
+   "fieldtype": "Float",
+   "label": "Thickness Target"
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2026-05-20 11:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Shree Polymer Ops",
+ "name": "SPP Inspection Template",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "read": 1,
+   "role": "Quality Manager"
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
