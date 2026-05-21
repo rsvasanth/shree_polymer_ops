@@ -811,7 +811,7 @@ class TransactionEngine:
 			
 		# ERPNext v15 SABB Cleanup
 		self._clear_legacy_stock_fields(doc)
-		self._save_with_retry(doc, action="insert")
+		self._save_with_retry(doc, action="insert", params=params)
 		
 		# Handle Attachments
 		if attachments:
@@ -1438,18 +1438,35 @@ class TransactionEngine:
 				if real_batch_name:
 					item["batch_no"] = real_batch_name
 					item["spp_batch_number"] = batch_id
+					self._mark_outward_batch_row_for_legacy_fields(item)
 				else:
 					# No batch found — auto-create if it follows the Cutbit naming pattern
 					if batch_id and str(batch_id).startswith("Cutbit_"):
 						self._ensure_batch_exists(item_code, batch_id)
 						item["batch_no"] = batch_id
 						item["spp_batch_number"] = batch_id
+						self._mark_outward_batch_row_for_legacy_fields(item)
 					else:
 						# No batch found — log but do NOT auto-create ghost batches
 						frappe.log_error(
 							title="Sheeting Batch Resolution Failed",
 							message=f"Could not resolve batch for item={item_code}, barcode={batch_id}"
 						)
+
+	def _mark_outward_batch_row_for_legacy_fields(self, item: Dict[str, Any]):
+		"""Use ERPNext's old serial/batch-field path for specific outward stock.
+
+		Without this flag, ERPNext v15 auto-creates an outward Serial and Batch
+		Bundle during validation, then rejects the same row on submit because the
+		legacy batch_no is still present.
+		"""
+		if (
+			(item.get("batch_no") or item.get("serial_no"))
+			and item.get("s_warehouse")
+			and not item.get("serial_and_batch_bundle")
+			and "use_serial_batch_fields" not in item
+		):
+			item["use_serial_batch_fields"] = 1
 
 	def _retire_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Bulk retire Item Clip/Bin mappings."""
@@ -1768,4 +1785,3 @@ def validate_cut_bit_asset(barcode):
 def validate_clip_for_release(barcode):
 	"""Backward compatibility alias for unified discovery."""
 	return get_asset_info({"barcode": barcode})
-

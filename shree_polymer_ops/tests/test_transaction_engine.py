@@ -6,7 +6,40 @@ from __future__ import unicode_literals
 import frappe
 import unittest
 import json
+from unittest.mock import Mock, patch
 from shree_polymer_ops.api import process_transaction, retry_transaction, TransactionEngine
+
+
+class TestTransactionEngineBatchResolution(unittest.TestCase):
+	def test_resolve_batch_identifiers_marks_outward_batch_rows_for_legacy_fields(self):
+		"""Specific outward batches must use ERPNext's old batch-field submit path."""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+		params = {
+			"doctype": "Stock Entry",
+			"items": [
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_26E21X1",
+					"s_warehouse": "Inspection - SPP",
+					"t_warehouse": "Stores - SPP",
+				},
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_26E21X2",
+					"t_warehouse": "Stores - SPP",
+				},
+			],
+		}
+
+		fake_db = Mock()
+		fake_db.get_value.return_value = "C_TEST/26/05/21/001"
+		with patch("shree_polymer_ops.api.frappe.db", fake_db):
+			engine._resolve_batch_identifiers(params)
+
+		self.assertEqual(params["items"][0]["batch_no"], "C_TEST/26/05/21/001")
+		self.assertEqual(params["items"][0]["spp_batch_number"], "C_26E21X1")
+		self.assertEqual(params["items"][0]["use_serial_batch_fields"], 1)
+		self.assertNotIn("use_serial_batch_fields", params["items"][1])
 
 
 class TestTransactionEngine(unittest.TestCase):
