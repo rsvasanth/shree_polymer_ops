@@ -359,7 +359,8 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Quality Inspection": get_rejected_quality_inspections,
 		"Shift Type": get_shift_types,
 		"Blanking Bin": get_blanking_bins,
-		"Mould Specification": get_mould_specifications
+		"Mould Specification": get_mould_specifications,
+		"Work Plan Item Target": get_work_plan_item_targets
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
@@ -837,6 +838,24 @@ def get_mould_specifications(last_sync_time=None):
 	return moulds
 
 
+def get_work_plan_item_targets(last_sync_time=None):
+	"""
+	Get Work Plan Item Target records for console offline caching.
+	These define the target_qty per item per shift_type, used in the
+	Work Planning screen to auto-calculate Planned Qty (actual_weight).
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+
+	return frappe.get_all(
+		"Work Plan Item Target",
+		filters=filters,
+		fields=["name", "item", "shift_type", "shift_series", "target_qty", "modified"],
+		limit=10000
+	)
+
+
 def _get_fields(doctype, fields):
 	"""Filter fields that exist in the doctype, always including 'name'."""
 	meta = frappe.get_meta(doctype)
@@ -848,6 +867,80 @@ def _get_fields(doctype, fields):
 	if "name" not in filtered:
 		filtered.insert(0, "name")
 	return filtered
+
+
+@frappe.whitelist()
+def get_item_target_and_actual_weight(item_code, shift_time):
+	"""
+	Get target quantity and auto-calculated actual weight for a given item + shift
+	from the Ops site (25spp.local). Used by the Console Work Planning screen
+	to auto-populate Planned Qty when operator selects an item and shift.
+
+	Lookup chain (broadest to narrowest):
+	  1. Exact match on Work Plan Item Target (item + shift_type)
+	  2. Normalised shift_time variants (leading zero / without)
+	  3. Strip any site prefix from item_code (e.g. "t.T7056" -> "T7056")
+
+	Multiplier is taken from SPP Settings.target_qty (default 2 if not set).
+
+	Returns:
+	    dict: { target_qty, multiplier, actual_weight }
+	         Returns zeros when no target is configured — caller should
+	         display a warning rather than block the user.
+	"""
+	from frappe.utils import flt
+
+	target_qty = 0.0
+	# Read multiplier from SPP Settings; fallback to 2.0 (the standard shift weight factor)
+	multiplier = 2.0
+	try:
+		spp_val = frappe.db.get_single_value("SPP Settings", "target_qty")
+		if spp_val:
+			multiplier = flt(spp_val, 3)
+	except Exception:
+		pass
+
+	# Build candidate shift_time strings to handle HH:MM:SS vs H:MM:SS differences
+	shift_candidates = [str(shift_time)]
+	if shift_time and ":" in str(shift_time):
+		parts = str(shift_time).split(":")
+		if len(parts) == 3:
+			hr, mn, sc = parts
+			# Add version without leading zero
+			if hr.startswith("0") and len(hr) > 1:
+				shift_candidates.append(f"{hr[1:]}:{mn}:{sc}")
+			# Add version with leading zero
+			elif not hr.startswith("0") and len(hr) == 1:
+				shift_candidates.append(f"0{hr}:{mn}:{sc}")
+
+	# Build candidate item codes — strip common site prefixes like "t.", "dev.", "spp."
+	item_candidates = [item_code]
+	if item_code and "." in item_code:
+		stripped = item_code.split(".", 1)[1]
+		if stripped:
+			item_candidates.append(stripped)
+
+	target_val = None
+	for item_cand in item_candidates:
+		if target_val:
+			break
+		for shift_cand in shift_candidates:
+			target_val = frappe.db.get_value(
+				"Work Plan Item Target",
+				{"item": item_cand, "shift_type": shift_cand},
+				"target_qty"
+			)
+			if target_val:
+				break
+
+	if target_val:
+		target_qty = flt(target_val, 3)
+
+	return {
+		"target_qty": target_qty,
+		"multiplier": multiplier,
+		"actual_weight": round(target_qty * multiplier, 3)
+	}
 
 @frappe.whitelist()
 def get_item_details(item_code):
