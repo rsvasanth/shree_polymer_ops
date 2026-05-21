@@ -260,7 +260,7 @@ doc_events = {
 
 # Fixtures
 fixtures = [
-    {"dt": "Custom Field", "filters": [["fieldname", "in", ["mix_barcode", "spp_batch_number"]]]}
+    {"dt": "Custom Field", "filters": [["fieldname", "in", ["mix_barcode", "spp_batch_number", "referenceid"]]]}
 ]
 
 # default_log_clearing_doctypes = {
