@@ -870,7 +870,7 @@ def _get_fields(doctype, fields):
 
 
 @frappe.whitelist()
-def get_item_target_and_actual_weight(item_code, shift_time):
+def get_item_target_and_actual_weight(item_code, shift_time, shift_series=None):
 	"""
 	Get target quantity and auto-calculated actual weight for a given item + shift
 	from the Ops site (25spp.local). Used by the Console Work Planning screen
@@ -879,7 +879,8 @@ def get_item_target_and_actual_weight(item_code, shift_time):
 	Lookup chain (broadest to narrowest):
 	  1. Exact match on Work Plan Item Target (item + shift_type)
 	  2. Normalised shift_time variants (leading zero / without)
-	  3. Strip any site prefix from item_code (e.g. "t.T7056" -> "T7056")
+	  3. Fallback match on item + shift_series
+	  4. Strip any site prefix from item_code (e.g. "t.T7056" -> "T7056")
 
 	Multiplier is taken from SPP Settings.target_qty (default 2 if not set).
 
@@ -913,6 +914,20 @@ def get_item_target_and_actual_weight(item_code, shift_time):
 			elif not hr.startswith("0") and len(hr) == 1:
 				shift_candidates.append(f"0{hr}:{mn}:{sc}")
 
+	shift_series_candidates = []
+	if shift_series:
+		shift_series_candidates.append(str(shift_series))
+
+	if not shift_series_candidates:
+		for shift_cand in shift_candidates:
+			resolved_series = frappe.db.get_value(
+				"Shift Type",
+				{"start_time": shift_cand},
+				"shift_series"
+			)
+			if resolved_series and resolved_series not in shift_series_candidates:
+				shift_series_candidates.append(str(resolved_series))
+
 	# Build candidate item codes — strip common site prefixes like "t.", "dev.", "spp."
 	item_candidates = [item_code]
 	if item_code and "." in item_code:
@@ -932,6 +947,19 @@ def get_item_target_and_actual_weight(item_code, shift_time):
 			)
 			if target_val:
 				break
+
+	if not target_val:
+		for item_cand in item_candidates:
+			if target_val:
+				break
+			for series_cand in shift_series_candidates:
+				target_val = frappe.db.get_value(
+					"Work Plan Item Target",
+					{"item": item_cand, "shift_series": series_cand},
+					"target_qty"
+				)
+				if target_val:
+					break
 
 	if target_val:
 		target_qty = flt(target_val, 3)
