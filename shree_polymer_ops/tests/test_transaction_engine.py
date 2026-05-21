@@ -41,6 +41,32 @@ class TestTransactionEngineBatchResolution(unittest.TestCase):
 		self.assertEqual(params["items"][0]["use_serial_batch_fields"], 1)
 		self.assertNotIn("use_serial_batch_fields", params["items"][1])
 
+	def test_marks_unresolved_outward_batch_rows_for_legacy_fields(self):
+		"""MBM, FBM, and CI payloads must be protected even before batch lookup succeeds."""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+		params = {
+			"doctype": "Stock Entry",
+			"items": [
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_TEST/26/05/21/001",
+					"s_warehouse": "Compound Inspection - SPP",
+					"t_warehouse": "Compound - SPP",
+					"use_serial_batch_fields": 0,
+				},
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_TEST/26/05/21/002",
+					"t_warehouse": "Compound - SPP",
+				},
+			],
+		}
+
+		engine._mark_stock_entry_outward_rows_for_legacy_fields(params)
+
+		self.assertEqual(params["items"][0]["use_serial_batch_fields"], 1)
+		self.assertNotIn("use_serial_batch_fields", params["items"][1])
+
 
 class TestTransactionEngine(unittest.TestCase):
 	"""Test cases for the Generic Transaction Engine."""

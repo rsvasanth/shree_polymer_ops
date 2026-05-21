@@ -632,8 +632,11 @@ class TransactionEngine:
 		# wipe any batch_no that doesn't match an existing Batch primary key.
 		if params.get('doctype') == 'Stock Entry':
 			self._resolve_batch_identifiers(params)
+			self._mark_stock_entry_outward_rows_for_legacy_fields(params)
 		
 		doc = frappe.get_doc(params)
+		if doc.doctype == "Stock Entry":
+			self._mark_stock_entry_outward_rows_for_legacy_fields(doc)
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
 		doc.docstatus = 0
@@ -1447,13 +1450,20 @@ class TransactionEngine:
 						item["spp_batch_number"] = batch_id
 						self._mark_outward_batch_row_for_legacy_fields(item)
 					else:
+						self._mark_outward_batch_row_for_legacy_fields(item)
 						# No batch found — log but do NOT auto-create ghost batches
 						frappe.log_error(
 							title="Sheeting Batch Resolution Failed",
 							message=f"Could not resolve batch for item={item_code}, barcode={batch_id}"
 						)
 
-	def _mark_outward_batch_row_for_legacy_fields(self, item: Dict[str, Any]):
+	def _mark_stock_entry_outward_rows_for_legacy_fields(self, stock_entry):
+		"""Mark every explicit outward batch/serial row for ERPNext's old field path."""
+		items = stock_entry.get("items", []) if hasattr(stock_entry, "get") else []
+		for item in items:
+			self._mark_outward_batch_row_for_legacy_fields(item)
+
+	def _mark_outward_batch_row_for_legacy_fields(self, item):
 		"""Use ERPNext's old serial/batch-field path for specific outward stock.
 
 		Without this flag, ERPNext v15 auto-creates an outward Serial and Batch
@@ -1464,9 +1474,12 @@ class TransactionEngine:
 			(item.get("batch_no") or item.get("serial_no"))
 			and item.get("s_warehouse")
 			and not item.get("serial_and_batch_bundle")
-			and "use_serial_batch_fields" not in item
+			and not item.get("use_serial_batch_fields")
 		):
-			item["use_serial_batch_fields"] = 1
+			if hasattr(item, "__setitem__"):
+				item["use_serial_batch_fields"] = 1
+			else:
+				item.use_serial_batch_fields = 1
 
 	def _retire_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Bulk retire Item Clip/Bin mappings."""
