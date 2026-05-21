@@ -1633,7 +1633,9 @@ def get_asset_info(params):
 				"asset_id": asset_id
 			}
 			
-		mapping = mapping[0]
+		# Wrap in frappe._dict to guarantee attribute access regardless of
+		# whether get_all returned plain dict or _dict on this Frappe build.
+		mapping = frappe._dict(mapping[0])
 
 		# 3. Resolve Native Stock Data
 		source_warehouse = spp_settings.default_sheeting_warehouse or "Sheeting - SPP"
