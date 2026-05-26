@@ -637,6 +637,9 @@ class TransactionEngine:
 		doc = frappe.get_doc(params)
 		if doc.doctype == "Stock Entry":
 			self._mark_stock_entry_outward_rows_for_legacy_fields(doc)
+
+		if doc.doctype == "Asset Movement":
+			self._prepare_asset_movement_reference(doc, params)
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
 		doc.docstatus = 0
@@ -1044,6 +1047,27 @@ class TransactionEngine:
 					item.stock_uom = item.stock_uom or val
 			if not item.conversion_factor:
 				item.conversion_factor = 1.0
+
+	def _prepare_asset_movement_reference(self, doc, params):
+		"""Set Asset Movement dynamic-link fields before ERPNext validation runs."""
+		reference_doctype = (
+			doc.get("reference_doctype")
+			or params.get("reference_doctype")
+			or self.metadata.get("reference_doctype")
+			or "Console Blanking DC Entry"
+		)
+		reference_name = (
+			doc.get("reference_name")
+			or params.get("reference_name")
+			or self.metadata.get("reference_name")
+			or self.reference_id
+			or self.context.get("reference_id")
+			or self.context.get("metadata", {}).get("reference_id")
+		)
+		if reference_doctype:
+			doc.reference_doctype = reference_doctype
+		if reference_name:
+			doc.reference_name = reference_name
 
 	def _clear_legacy_stock_fields(self, doc):
 		"""Helper to clear batch_no/serial_no if SABB is already linked.
