@@ -101,93 +101,6 @@ def process_transaction(payload=None):
 		}
 
 
-@frappe.whitelist()
-def validate_final_visual_sublot(lot_no):
-	"""Validate a submitted Smart Screen Sub Lot Entry for Final Visual Inspection."""
-	if not lot_no:
-		return {"status": "Failed", "message": "Sub-lot number is required"}
-
-	if not frappe.db.exists("DocType", "Sub Lot Entry"):
-		return {"status": "Failed", "message": "Sub Lot Entry DocType is not available on this site"}
-
-	filters = {
-		"docstatus": 1,
-	}
-	or_filters = [
-		["Sub Lot Entry", "sublot_number", "=", lot_no],
-		["Sub Lot Entry", "sublot_batch", "=", lot_no],
-		["Sub Lot Entry", "barcode", "=", lot_no],
-	]
-	entries = frappe.get_all(
-		"Sub Lot Entry",
-		filters=filters,
-		or_filters=or_filters,
-		fields=[
-			"name",
-			"item_code",
-			"sublot_number",
-			"sublot_batch",
-			"batch",
-			"sublot_qty",
-			"final_sublot_qty",
-			"uom",
-			"warehouse",
-			"source_warehouse",
-			"target_warehouse",
-			"stockentry_ref",
-			"source_document",
-			"source_document_name",
-		],
-		order_by="creation desc",
-		limit=1,
-	)
-
-	if not entries:
-		return {
-			"status": "Failed",
-			"message": f"No submitted Sub Lot Entry found for {lot_no}",
-		}
-
-	entry = entries[0]
-	process = None
-	if entry.get("source_document") == "Sub Lot Process" and entry.get("source_document_name"):
-		process = frappe.db.get_value(
-			"Sub Lot Process",
-			entry.source_document_name,
-			["name", "work_order", "warehouse", "barcode", "spp_batch_number", "sublot_qty"],
-			as_dict=True,
-		)
-
-	if not process and frappe.db.exists("DocType", "Sub Lot Process"):
-		process = frappe.db.get_value(
-			"Sub Lot Process",
-			{
-				"docstatus": ["in", [0, 1]],
-				"barcode": entry.get("sublot_batch") or entry.get("sublot_number"),
-			},
-			["name", "work_order", "warehouse", "barcode", "spp_batch_number", "sublot_qty"],
-			as_dict=True,
-		)
-
-	qty = flt(entry.get("final_sublot_qty") or entry.get("sublot_qty"))
-	return {
-		"status": "Success",
-		"sublot": {
-			"name": entry.name,
-			"item_code": entry.item_code,
-			"sublot_number": entry.sublot_number,
-			"sublot_batch": entry.sublot_batch,
-			"batch": entry.batch,
-			"available_qty": qty,
-			"uom": entry.uom,
-			"warehouse": entry.warehouse or entry.target_warehouse or entry.source_warehouse,
-			"stockentry_ref": entry.stockentry_ref,
-			"sub_lot_process": process.get("name") if process else entry.get("source_document_name"),
-			"work_order": process.get("work_order") if process else None,
-		},
-	}
-
-
 class TransactionEngine:
 	"""
 	Orchestrates atomic execution of multi-step ERP transactions.
@@ -668,7 +581,6 @@ class TransactionEngine:
 			"make_mapped_doc": self._make_mapped_doc,
 			"get_doc": self._get_doc,
 			"call_method": self._call_method,
-			"call_function": self._call_function,
 			"set_value": self._set_value,
 			"retire_mappings": self._retire_mappings,
 		}
@@ -678,35 +590,6 @@ class TransactionEngine:
 			frappe.throw(_("Unknown action: {0}").format(action))
 			
 		return handler(params)
-
-	def _call_function(self, params: Dict[str, Any]) -> Dict[str, Any]:
-		"""Call an allow-listed whitelisted function from a transaction step.
-
-		This is intentionally narrower than arbitrary dotted-method execution.
-		Console uses it for Smart Screen workflows where the business logic lives
-		in a domain API instead of a DocType method.
-		"""
-		allowed_methods = {
-			"smart_screens.smart_screens.api.quality_inspection.complete_final_visual_inspection_workflow",
-		}
-		method = params.get("method") or params.get("dotted_method") or params.get("doctype")
-		if method not in allowed_methods:
-			frappe.throw(_("Function method not allowed in transaction engine: {0}").format(method))
-
-		args = params.get("args") or {
-			key: value for key, value in params.items()
-			if key not in {"doctype", "method", "dotted_method"}
-		}
-		if isinstance(args, str):
-			args = json.loads(args)
-		if not isinstance(args, dict):
-			frappe.throw(_("call_function args must be a JSON object"))
-
-		fn = frappe.get_attr(method)
-		result = fn(**args)
-		if isinstance(result, dict):
-			return result
-		return {"status": "success", "result": result}
 
 	def _create_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Create a new document with idempotency check."""
