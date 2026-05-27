@@ -1188,24 +1188,14 @@ class TransactionEngine:
 			or self.context.get("metadata", {}).get("reference_id")
 		)
 
-		# Robust fallback: if reference_doctype doesn't exist on this site (e.g. Console doctype on Ops),
-		# use the native "MES Transaction Log" of the executing transaction instead.
+		# If the resolved reference_doctype doesn't exist on this site (e.g. Console-only doctype on Ops),
+		# completely clear both reference_doctype and reference_name to skip dynamic link validation.
 		if reference_doctype and not frappe.db.exists("DocType", reference_doctype):
-			if getattr(self, "log", None):
-				reference_doctype = "MES Transaction Log"
-				reference_name = self.log.name
-			else:
-				reference_doctype = None
-				reference_name = None
+			reference_doctype = None
+			reference_name = None
 
-		if not reference_doctype and getattr(self, "log", None):
-			reference_doctype = "MES Transaction Log"
-			reference_name = self.log.name
-
-		if reference_doctype:
-			doc.reference_doctype = reference_doctype
-		if reference_name:
-			doc.reference_name = reference_name
+		doc.reference_doctype = reference_doctype
+		doc.reference_name = reference_name
 
 	def _normalise_asset_movement_locations(self, doc):
 		"""Use each Asset's current location so mixed-location bin moves do not fail."""
