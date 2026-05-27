@@ -757,6 +757,13 @@ class TransactionEngine:
 
 		if doc.doctype == "Asset Movement":
 			self._prepare_asset_movement_reference(doc, params)
+			self._normalise_asset_movement_locations(doc)
+			if not doc.get("assets"):
+				return {
+					"doctype": "Asset Movement",
+					"status": "Skipped",
+					"message": "No asset movement required; assets are already in the target location",
+				}
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
 		doc.docstatus = 0
@@ -1185,6 +1192,18 @@ class TransactionEngine:
 			doc.reference_doctype = reference_doctype
 		if reference_name:
 			doc.reference_name = reference_name
+
+	def _normalise_asset_movement_locations(self, doc):
+		"""Use each Asset's current location so mixed-location bin moves do not fail."""
+		kept_rows = []
+		for row in doc.get("assets") or []:
+			current_location = frappe.db.get_value("Asset", row.asset, "location") if row.asset else None
+			if current_location:
+				row.source_location = current_location
+			if row.source_location and row.target_location and row.source_location == row.target_location:
+				continue
+			kept_rows.append(row)
+		doc.set("assets", kept_rows)
 
 	def _clear_legacy_stock_fields(self, doc):
 		"""Helper to clear batch_no/serial_no if SABB is already linked.
