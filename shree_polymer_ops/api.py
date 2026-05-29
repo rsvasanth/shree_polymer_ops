@@ -503,8 +503,18 @@ class TransactionEngine:
 			"retry_count": 0
 		}
 		
-		# Set dynamic link reference if provided
-		if self.reference_doctype and self.reference_name:
+		# Set dynamic-link reference fields only when the resolved doctype
+		# actually exists on this site. Console-only doctypes (e.g.
+		# "Console Blanking DC Entry") arrive in metadata.reference_doctype
+		# but don't exist on Ops; setting them would let `_validate_links`
+		# throw "Reference DocType must be set first" because the resolved
+		# Link field is cleared mid-validation while reference_name is
+		# still set on the Dynamic Link pair.
+		if (
+			self.reference_doctype
+			and self.reference_name
+			and frappe.db.exists("DocType", self.reference_doctype)
+		):
 			log_data["reference_doctype"] = self.reference_doctype
 			log_data["reference_name"] = self.reference_name
 			
