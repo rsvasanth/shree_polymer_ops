@@ -153,6 +153,12 @@ doc_events = {
 	"Shift Type": {
 		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
 	},
+	"Asset": {
+		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
+	"Asset Movement": {
+		"on_submit": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
 	"Stock Entry": {
 		"on_submit": "shree_polymer_ops.sync_api.trigger_console_sync",
 		"on_cancel": [
