@@ -360,7 +360,8 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Shift Type": get_shift_types,
 		"Blanking Bin": get_blanking_bins,
 		"Mould Specification": get_mould_specifications,
-		"Work Plan Item Target": get_work_plan_item_targets
+		"Work Plan Item Target": get_work_plan_item_targets,
+		"Asset": get_assets,
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
@@ -790,6 +791,35 @@ def get_shift_types(last_sync_time=None):
 		"Shift Type",
 		filters=filters,
 		fields=fields
+	)
+
+
+def get_assets(last_sync_time=None):
+	"""Sync physical Asset records (Blanking Bins + Moulds) to Console.
+
+	Filtered to asset_category in ("Blanking Bin", "Mould") to avoid syncing
+	office equipment etc. Console needs `location`, `bin_weight`, `item_code`
+	to validate BDE scans locally and resolve Asset Movement source_location
+	declaratively (instead of round-tripping `get_asset_info` on every scan).
+	"""
+	filters = {
+		"docstatus": ["!=", 2],
+		"asset_category": ["in", ["Blanking Bin", "Mould"]],
+	}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+
+	return frappe.get_all(
+		"Asset",
+		filters=filters,
+		fields=[
+			"name", "asset_name", "asset_category",
+			"item_code", "item_name",
+			"barcode_text", "bin_weight",
+			"location", "status",
+			"company", "modified",
+		],
+		limit_page_length=0,
 	)
 
 
