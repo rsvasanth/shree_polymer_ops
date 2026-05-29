@@ -6,4 +6,5 @@
 shree_polymer_ops.patches.add_index_to_stock_entry_detail
 shree_polymer_ops.patches.seed_spp_defect_types_and_templates
 shree_polymer_ops.patches.fix_work_plan_item_target_shift_link
+shree_polymer_ops.patches.drop_ops_work_planning
 # Patches added in this section will be executed after doctypes are migrated
