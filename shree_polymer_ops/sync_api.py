@@ -801,24 +801,30 @@ def get_assets(last_sync_time=None):
 	office equipment etc. Console needs `location`, `bin_weight`, `item_code`
 	to validate BDE scans locally and resolve Asset Movement source_location
 	declaratively (instead of round-tripping `get_asset_info` on every scan).
+
+	`barcode_text` and `bin_weight` are SPP custom fields on Asset; uses
+	_get_fields to silently drop any that aren't installed on this site.
 	"""
 	filters = {
 		"docstatus": ["!=", 2],
-		"asset_category": ["in", ["Blanking Bin", "Mould"]],
 	}
+	# asset_category may not exist on a barebones Frappe install; guard it.
+	if frappe.get_meta("Asset").has_field("asset_category"):
+		filters["asset_category"] = ["in", ["Blanking Bin", "Mould"]]
 	if last_sync_time:
 		filters["modified"] = [">=", last_sync_time]
 
+	fields = _get_fields("Asset", [
+		"name", "asset_name", "asset_category",
+		"item_code", "item_name",
+		"barcode_text", "bin_weight",
+		"location", "status",
+		"company", "modified",
+	])
 	return frappe.get_all(
 		"Asset",
 		filters=filters,
-		fields=[
-			"name", "asset_name", "asset_category",
-			"item_code", "item_name",
-			"barcode_text", "bin_weight",
-			"location", "status",
-			"company", "modified",
-		],
+		fields=fields,
 		limit_page_length=0,
 	)
 
