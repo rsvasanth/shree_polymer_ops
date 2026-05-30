@@ -2008,56 +2008,14 @@ def find_draft_stock_entry(barcode, item_code=None):
 	
 	se_item = se_items[0]
 	stock_entry_name = se_item.stock_entry
-	
-	# Try to find the DCR reference
-	# The DCR tracks which delivery created the raw materials
-	# We look at the Work Order → source materials → DCR chain
-	dc_receipt_id = ""
-	
 	work_order = frappe.db.get_value("Stock Entry", stock_entry_name, "work_order")
-	if work_order:
-		# Check if there's a custom link to DCR on the Work Order or via the source material's DCR
-		# The DCR reference is typically on the source Stock Entry that received the materials
-		# For now, try to find it via the consumption items' batch trail
-		consumption_items = frappe.db.sql("""
-			SELECT sed.mix_barcode, sed.spp_batch_number, sed.item_code
-			FROM `tabStock Entry Detail` sed
-			WHERE sed.parent = %(se)s AND sed.is_finished_item = 0
-			LIMIT 1
-		""", {"se": stock_entry_name}, as_dict=True)
-		
-		if consumption_items:
-			rm_barcode = consumption_items[0].mix_barcode or consumption_items[0].spp_batch_number
-			if rm_barcode:
-				# Find the Material Receipt SE that brought in this raw material
-				receipt_se = frappe.db.sql("""
-					SELECT sed.parent
-					FROM `tabStock Entry Detail` sed
-					INNER JOIN `tabStock Entry` se ON sed.parent = se.name
-					WHERE (sed.mix_barcode = %(barcode)s OR sed.spp_batch_number = %(barcode)s)
-					  AND se.stock_entry_type = 'Material Receipt'
-					  AND se.docstatus = 1
-					ORDER BY se.creation DESC
-					LIMIT 1
-				""", {"barcode": rm_barcode}, as_dict=True)
-				
-				if receipt_se:
-					# Check if this Material Receipt is linked to a DCR
-					# DCR stores its SE reference, or the SE might have a custom link
-					dcr = frappe.db.get_value(
-						"Delivery Challan Receipt",
-						{"stock_entry": receipt_se[0].parent},
-						"name"
-					)
-					if dcr:
-						dc_receipt_id = dcr
-	
+
 	return {
 		"stock_entry": stock_entry_name,
 		"item_code": se_item.item_code,
 		"qty": float(se_item.qty),
 		"batch_no": se_item.batch_no or se_item.spp_batch_number or barcode,
-		"dc_receipt_id": dc_receipt_id,
+		"dc_receipt_id": "",
 		"work_order": work_order or ""
 	}
 
@@ -2128,26 +2086,11 @@ def get_compound_aging_info(compound_ref, stock_id=None, dc_receipt_id=None):
 		return {}
 	
 	mixing_datetime = None
-	
-	# Try DCR first (most accurate source)
-	if dc_receipt_id and frappe.db.exists("Delivery Challan Receipt", dc_receipt_id):
-		dcr_data = frappe.db.get_value(
-			"Delivery Challan Receipt",
-			dc_receipt_id,
-			["dc_receipt_date", "mixing_time"],
-			as_dict=True
-		)
-		if dcr_data:
-			date_part = str(getdate(dcr_data.dc_receipt_date)) if dcr_data.dc_receipt_date else None
-			time_part = str(dcr_data.mixing_time) if dcr_data.mixing_time else None
-			if date_part and time_part:
-				# Trim microseconds if present
-				if len(time_part) > 8:
-					time_part = time_part.split('.')[0]
-				mixing_datetime = f"{date_part} {time_part}"
-	
-	# Fallback to Stock Entry posting date/time
-	if not mixing_datetime and stock_id:
+
+	# dc_receipt_id is accepted for backward-compat with the Console caller but
+	# ignored — per ADR-006 Ops never resolves Legacy-only doctypes. Mixing
+	# time comes from the Stock Entry posting date/time.
+	if stock_id:
 		se_data = frappe.db.get_value(
 			"Stock Entry",
 			stock_id,

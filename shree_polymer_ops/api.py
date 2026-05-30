@@ -809,9 +809,8 @@ class TransactionEngine:
 		for d in doc.get_all_children():
 			d.docstatus = 0
 
-		# RESILIENCE: Quality Inspection — auto-enrich from context, following legacy pattern
-		# Reference: shree_polymer_custom_app/doctype/compound_inspection/compound_inspection.py
-		# create_quality_inspection_entry() shows the required field structure.
+		# RESILIENCE: Quality Inspection — auto-enrich from context.
+		# Required field structure: inspected_by, reference_type, reference_name, item_code, sample_size.
 		if doc.doctype == "Quality Inspection":
 			qi_data = self.context.get("quality_inspection_data") or {}
 			ci_data = self.context.get("compound_inspection_data") or {}
