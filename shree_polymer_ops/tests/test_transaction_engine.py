@@ -10,6 +10,31 @@ from unittest.mock import Mock, patch
 from shree_polymer_ops.api import process_transaction, retry_transaction, TransactionEngine
 
 
+class _FakeItem(dict):
+	"""Stock Entry Detail stand-in supporting both dict-get and attribute access,
+	mirroring how _clear_legacy_stock_fields reads (.get) and writes (item.x = ...)
+	a child row. ``name`` defaults to None to model a pre-insert row."""
+
+	def __init__(self, **kwargs):
+		super().__init__(**kwargs)
+		self.setdefault("name", None)
+
+	def __getattr__(self, key):
+		try:
+			return self[key]
+		except KeyError:
+			raise AttributeError(key)
+
+	def __setattr__(self, key, value):
+		self[key] = value
+
+
+class _FakeDoc:
+	def __init__(self, items, doctype="Stock Entry"):
+		self.doctype = doctype
+		self.items = items
+
+
 class TestTransactionEngineBatchResolution(unittest.TestCase):
 	def test_resolve_batch_identifiers_marks_outward_batch_rows_for_legacy_fields(self):
 		"""Specific outward batches must use ERPNext's old batch-field submit path."""
@@ -66,6 +91,42 @@ class TestTransactionEngineBatchResolution(unittest.TestCase):
 
 		self.assertEqual(params["items"][0]["use_serial_batch_fields"], 1)
 		self.assertNotIn("use_serial_batch_fields", params["items"][1])
+
+	def test_clear_legacy_stock_fields_keeps_deliberate_accumulation_batch(self):
+		"""Cut Bit's produced row deliberately targets the existing Cutbit_<item>
+		batch (use_serial_batch_fields=1 + explicit batch_no that exists). It must
+		NOT be cleared, so stock accumulates into one canonical batch like legacy.
+		Sheeting/MBE produced rows carry no batch_no and must still be cleared so
+		ERPNext mints a fresh batch.
+		"""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+
+		cut_bit_target = _FakeItem(
+			item_code="C_8010",
+			t_warehouse="Cutbit - SPP",
+			batch_no="Cutbit_C_8010",
+			use_serial_batch_fields=1,
+		)
+		sheeting_target = _FakeItem(
+			item_code="T3411",
+			t_warehouse="Sheeting - SPP",
+			spp_batch_number="C_26D28X6-1",
+			use_serial_batch_fields=1,
+		)
+		doc = _FakeDoc([cut_bit_target, sheeting_target])
+
+		fake_db = Mock()
+		fake_db.exists.return_value = True  # Cutbit_C_8010 exists
+		with patch("shree_polymer_ops.api.frappe.db", fake_db):
+			engine._clear_legacy_stock_fields(doc)
+
+		# Cut Bit target preserved → accumulates into Cutbit_C_8010
+		self.assertEqual(cut_bit_target["batch_no"], "Cutbit_C_8010")
+		self.assertEqual(cut_bit_target["use_serial_batch_fields"], 1)
+
+		# Sheeting target cleared → ERPNext auto-creates a fresh batch
+		self.assertIsNone(sheeting_target["batch_no"])
+		self.assertEqual(sheeting_target["use_serial_batch_fields"], 0)
 
 
 class TestTransactionEngine(unittest.TestCase):
