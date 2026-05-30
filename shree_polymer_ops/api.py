@@ -1248,9 +1248,21 @@ class TransactionEngine:
 					if sabb_exists:
 						needs_clear = True
 
-				# 3. Produced items must never carry a pre-assigned batch_no
+				# 3. Produced items get a fresh auto-created batch — EXCEPT when the
+				#    Console payload deliberately targets an existing accumulation
+				#    batch (Cut Bit's canonical Cutbit_<item>). Console owns that
+				#    decision; Ops must honor the explicit batch_no via the legacy
+				#    field path instead of letting ERPNext mint a new dated batch.
+				#    Sheeting/MBE produced rows carry no batch_no, so they still clear.
 				if item.get("t_warehouse") and not item.get("s_warehouse"):
-					needs_clear = True
+					deliberate_batch = (
+						item.get("batch_no")
+						and item.get("use_serial_batch_fields")
+						and not item.get("serial_and_batch_bundle")
+						and frappe.db.exists("Batch", item.get("batch_no"))
+					)
+					if not deliberate_batch:
+						needs_clear = True
 
 				if needs_clear:
 					item.batch_no = None
