@@ -1203,6 +1203,13 @@ class TransactionEngine:
 			reference_doctype = None
 			reference_name = None
 
+		# A dynamic link requires BOTH fields or NEITHER. When we have a reference
+		# name (e.g. the Console reference_id) but no valid reference doctype,
+		# ERPNext raises "Reference Document Type must be set first" — so drop the
+		# orphan name rather than leak a half-set dynamic link.
+		if not reference_doctype:
+			reference_name = None
+
 		doc.reference_doctype = reference_doctype
 		doc.reference_name = reference_name
 
@@ -1628,11 +1635,23 @@ class TransactionEngine:
 					item["spp_batch_number"] = batch_id
 					self._mark_outward_batch_row_for_legacy_fields(item)
 				else:
+					# A produced row (t_warehouse, no s_warehouse) that carries an
+					# EXPLICIT batch_no names its own output batch — legacy names the
+					# moulding FG batch "T"+lot and the inspection rejection SE later
+					# consumes from it. Create it so the produce lands in that exact
+					# batch instead of an auto-dated one. Gated on batch_no (not the
+					# spp_batch_number barcode) so auto-batched produces (MBM) are
+					# untouched.
+					is_produced_row = item.get("t_warehouse") and not item.get("s_warehouse")
 					# No batch found — auto-create if it follows the Cutbit naming pattern
 					if batch_id and str(batch_id).startswith("Cutbit_"):
 						self._ensure_batch_exists(item_code, batch_id)
 						item["batch_no"] = batch_id
 						item["spp_batch_number"] = batch_id
+						self._mark_outward_batch_row_for_legacy_fields(item)
+					elif is_produced_row and item.get("batch_no"):
+						self._ensure_batch_exists(item_code, item["batch_no"])
+						item["spp_batch_number"] = item["batch_no"]
 						self._mark_outward_batch_row_for_legacy_fields(item)
 					else:
 						self._mark_outward_batch_row_for_legacy_fields(item)
