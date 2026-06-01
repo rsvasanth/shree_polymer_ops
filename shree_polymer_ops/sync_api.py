@@ -353,6 +353,7 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Operation": get_operations,
 		"BOM": get_boms,
 		"Employee": get_employees,
+		"Deflashing Vendor": get_deflashing_vendors,
 		"User": get_users,
 		"Batch": get_batches,
 		"Sheeting Clip": get_sheeting_clips,
@@ -774,7 +775,22 @@ def get_employees(last_sync_time=None):
 		filters=filters,
 		fields=["name", "employee_name", "user_id", "designation", "branch", "department", "modified"]
 	)
- 
+
+def get_deflashing_vendors(last_sync_time=None):
+	"""Get deflashing-vendor Suppliers (DFxxx) for the Console vendor master.
+
+	The Supplier name IS the DFxxx code and the value the Console-side
+	`deflashing_vendor` inventory dimension carries on dispatch/receipt.
+	"""
+	filters = {"name": ["like", "DF%"]}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	return frappe.get_all(
+		"Supplier",
+		filters=filters,
+		fields=["name", "supplier_name", "supplier_group", "disabled", "modified"]
+	)
+
 def get_shift_types(last_sync_time=None):
 	"""Get active shift types for synchronization."""
 	filters = {}
