@@ -33,6 +33,10 @@ class _FakeDoc:
 	def __init__(self, items, doctype="Stock Entry"):
 		self.doctype = doctype
 		self.items = items
+		self.docstatus = 1
+
+	def as_dict(self):
+		return {"doctype": self.doctype, "name": "EXISTING-DOC"}
 
 
 class TestTransactionEngineBatchResolution(unittest.TestCase):
@@ -127,6 +131,35 @@ class TestTransactionEngineBatchResolution(unittest.TestCase):
 		# Sheeting target cleared → ERPNext auto-creates a fresh batch
 		self.assertIsNone(sheeting_target["batch_no"])
 		self.assertEqual(sheeting_target["use_serial_batch_fields"], 0)
+
+
+class TestTransactionEngineWorkOrderIdempotency(unittest.TestCase):
+	def test_work_order_reference_id_lookup_includes_production_item(self):
+		"""Work Planning sends one shared reference id for multiple line items.
+		Each Work Order must be idempotent per produced item, otherwise all rows
+		reuse the first Work Order and inherit the same Job Card.
+		"""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+		fake_db = Mock()
+		fake_db.get_value.return_value = "MFG-WO-EXISTING"
+
+		with (
+			patch("shree_polymer_ops.api.frappe.db", fake_db),
+			patch("shree_polymer_ops.api.frappe.get_doc", return_value=_FakeDoc([], doctype="Work Order")),
+		):
+			engine._create_doc({
+				"doctype": "Work Order",
+				"referenceid": "WP-TEST-001",
+				"production_item": "T4012 TI",
+				"qty": 160,
+				"__submit": True,
+			})
+
+		fake_db.get_value.assert_called_once_with(
+			"Work Order",
+			{"referenceid": "WP-TEST-001", "production_item": "T4012 TI"},
+			"name",
+		)
 
 
 class TestTransactionEngine(unittest.TestCase):
