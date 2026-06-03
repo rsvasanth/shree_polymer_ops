@@ -729,7 +729,10 @@ class TransactionEngine:
 		
 		existing_name = None
 		if reference_id:
-			existing_name = frappe.db.get_value(doctype, {"referenceid": reference_id}, "name")
+			filters = {"referenceid": reference_id}
+			if doctype == "Work Order" and params.get("production_item"):
+				filters["production_item"] = params.get("production_item")
+			existing_name = frappe.db.get_value(doctype, filters, "name")
 		elif remote_docname:
 			# For Work Orders, check by production_item + remote_docname
 			filters = {"remote_docname": remote_docname}
