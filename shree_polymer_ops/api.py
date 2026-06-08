@@ -1301,7 +1301,15 @@ class TransactionEngine:
 	def _update_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Update an existing document and optionally submit it."""
 		doc = frappe.get_doc(params.get('doctype'), params.get('name'))
-		
+
+		# Idempotent draft-submit: an inspection rejection SE is backfilled + submitted
+		# at MPE (legacy submit_inspection_stock_entries_from_moulding) and again
+		# re-checked at Lot inspection. If it is already submitted there is nothing to
+		# do — skip rather than error on "cannot edit a submitted document".
+		if params.get('__submit') and doc.docstatus == 1:
+			self._track_impacted_keys(doc)
+			return doc.as_dict()
+
 		attachments = params.pop('__attachments', [])
 		
 		# Filter out special parameters
