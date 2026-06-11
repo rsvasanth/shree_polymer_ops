@@ -777,12 +777,14 @@ def get_employees(last_sync_time=None):
 	)
 
 def get_deflashing_vendors(last_sync_time=None):
-	"""Get deflashing-vendor Suppliers (DFxxx) for the Console vendor master.
+	"""Get deflashing-vendor Suppliers for the Console vendor master.
 
-	The Supplier name IS the DFxxx code and the value the Console-side
-	`deflashing_vendor` inventory dimension carries on dispatch/receipt.
+	On Ops the deflashing vendors are Suppliers in the "Job Worker" supplier group.
+	The Supplier name carries the code the Console-side `deflashing_vendor` inventory
+	dimension uses on dispatch/receipt. Identified by the Job Worker group (not the
+	DF name prefix), so Job Worker vendors whose name is not DF-prefixed sync too.
 	"""
-	filters = {"name": ["like", "DF%"]}
+	filters = {"supplier_group": "Job Worker"}
 	if last_sync_time:
 		filters["modified"] = [">=", last_sync_time]
 	return frappe.get_all(
