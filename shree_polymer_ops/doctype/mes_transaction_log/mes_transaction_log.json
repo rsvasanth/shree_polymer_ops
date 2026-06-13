@@ -9,6 +9,7 @@
     "field_order": [
         "naming_series",
         "process_name",
+        "idempotency_key",
         "reference_doctype",
         "reference_name",
         "column_break_1",
@@ -36,6 +37,13 @@
             "in_list_view": 1,
             "label": "Process Name",
             "reqd": 1
+        },
+        {
+            "fieldname": "idempotency_key",
+            "fieldtype": "Data",
+            "label": "Idempotency Key",
+            "search_index": 1,
+            "description": "Stable Console reference_id. Used to deduplicate retries and to let Console reconcile a lost response. Always set, independent of reference_doctype existence."
         },
         {
             "fieldname": "reference_doctype",
