@@ -7,4 +7,5 @@ shree_polymer_ops.patches.add_index_to_stock_entry_detail
 shree_polymer_ops.patches.seed_spp_defect_types_and_templates
 shree_polymer_ops.patches.drop_ops_work_planning
 shree_polymer_ops.patches.restore_wpit_duration_and_shift_series
+shree_polymer_ops.patches.backfill_mes_log_idempotency_key
 # Patches added in this section will be executed after doctypes are migrated

@@ -102,6 +102,58 @@ def process_transaction(payload=None):
 
 
 @frappe.whitelist()
+def get_transaction_status(idempotency_key=None, reference_id=None):
+	"""Report the authoritative status of a transaction by its idempotency key.
+
+	Console calls this to reconcile when a process_transaction response is lost
+	in transit (e.g. a stripped body surfacing as 'Payload is required', or a
+	timeout). The transaction may have committed on Ops even though Console
+	never saw the reply; this endpoint is the source of truth.
+
+	Returns the most recent MES Transaction Log for the key:
+		{
+		  "found": bool,
+		  "status": "Success" | "Failed" | "In Progress" | None,
+		  "log_name": str | None,
+		  "idempotency_key": str,
+		  "process_name": str | None,
+		  "step_results": dict,
+		  "error_message": str | None,
+		}
+	"""
+	key = idempotency_key or reference_id
+	if not key:
+		return {"found": False, "status": None, "idempotency_key": None}
+
+	logs = frappe.get_all(
+		"MES Transaction Log",
+		filters={"idempotency_key": key},
+		fields=["name", "status", "process_name", "step_results", "error_message"],
+		# Prefer a terminal Success over an older In Progress / Failed.
+		order_by="field(status, 'Success', 'In Progress', 'Failed') asc, creation desc",
+		limit=1,
+	)
+	if not logs:
+		return {"found": False, "status": None, "idempotency_key": key}
+
+	log = logs[0]
+	try:
+		step_results = json.loads(log.step_results) if log.step_results else {}
+	except (ValueError, TypeError):
+		step_results = {}
+
+	return {
+		"found": True,
+		"status": log.status,
+		"log_name": log.name,
+		"idempotency_key": key,
+		"process_name": log.process_name,
+		"step_results": step_results,
+		"error_message": log.error_message,
+	}
+
+
+@frappe.whitelist()
 def validate_final_visual_sublot(lot_no):
 	"""Validate a submitted Smart Screen Sub Lot Entry for Final Visual Inspection."""
 	if not lot_no:
@@ -213,6 +265,10 @@ class TransactionEngine:
 		self.process_name = self.metadata.get('process_name', 'Unknown Process')
 		self.reference_doctype = self.metadata.get('reference_doctype')
 		self.reference_name = self.reference_id or self.metadata.get('reference_name')
+		# Stable idempotency key — the Console reference_id, ALWAYS. Unlike
+		# reference_name (a Dynamic Link, gated on doctype existence and later
+		# clobbered), this is the durable dedup/reconcile key.
+		self.idempotency_key = self.reference_id or self.metadata.get('reference_name')
 		
 		# Inject target_system identify for conditional actions
 		self.context['target_system'] = "Ops"
@@ -463,20 +519,30 @@ class TransactionEngine:
 
 	def _check_existing_transaction(self):
 		"""
-		Check for existing transaction with same reference name and status.
-		
-		This prevents duplicate processing if the same request is sent multiple times.
-		
+		Check for an existing transaction with the same idempotency key.
+
+		Idempotency is keyed on the Console reference_id (idempotency_key), NOT
+		on reference_name — reference_name is a Dynamic Link that (a) is only set
+		when the Console reference_doctype exists on Ops (false for every
+		Console-centric process such as MOULDING_PRODUCTION_ENTRY) and (b) gets
+		reassigned to the last document created in the sequence. Both make it
+		useless as a dedup key. idempotency_key is always the stable reference_id.
+
+		This is what makes a retry of a transaction that already committed (but
+		whose response was lost in transit) return the prior success instead of
+		re-executing and corrupting stock.
+
 		Returns:
 			dict/None: Existing log entry if found.
 		"""
-		if not self.reference_name:
+		key = self.idempotency_key
+		if not key:
 			return None
-			
+
 		logs = frappe.get_all(
 			"MES Transaction Log",
 			filters={
-				"reference_name": self.reference_name,
+				"idempotency_key": key,
 				"status": ["in", ["Success", "In Progress"]]
 			},
 			fields=["name", "status", "step_results"],
@@ -498,6 +564,9 @@ class TransactionEngine:
 		log_data = {
 			"doctype": "MES Transaction Log",
 			"process_name": self.process_name,
+			# Always persist the idempotency key — independent of whether the
+			# reference_doctype exists on Ops. This is the dedup/reconcile anchor.
+			"idempotency_key": self.idempotency_key,
 			"status": "In Progress",
 			"payload": json.dumps(self.payload, indent=2),
 			"retry_count": 0
