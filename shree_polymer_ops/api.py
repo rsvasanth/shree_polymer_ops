@@ -767,6 +767,7 @@ class TransactionEngine:
 		"""
 		allowed_methods = {
 			"smart_screens.smart_screens.api.quality_inspection.complete_final_visual_inspection_workflow",
+			"shree_polymer_ops.finishing.pdir_manufacture",
 		}
 		method = params.get("method") or params.get("dotted_method") or params.get("doctype")
 		if method not in allowed_methods:
