@@ -361,6 +361,7 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Shift Type": get_shift_types,
 		"Blanking Bin": get_blanking_bins,
 		"Mould Specification": get_mould_specifications,
+		"Product Mould Definition": get_product_mould_definitions,
 		"Work Plan Item Target": get_work_plan_item_targets,
 		"Asset": get_assets,
 	}
@@ -888,8 +889,51 @@ def get_mould_specifications(last_sync_time=None):
 				"wtlift_min_gms", "wtlift_max_gms", "wtlift_avg_gms"
 			]
 		)
-		
+
 	return moulds
+
+
+def get_product_mould_definitions(last_sync_time=None):
+	"""Master records for Console Product Mould Definition mirror.
+
+	Superset of Mould Specification: carries the moulding parameters plus the
+	ordered finishing operations and the customer-inspection gate. Children
+	(operations + blank specifications) are fetched inline per record.
+	"""
+	filters = "1=1"
+	if last_sync_time:
+		filters = f"pmd.modified >= '{last_sync_time}'"
+
+	defs = frappe.db.sql(f"""
+		SELECT
+			pmd.name, pmd.naming_id, pmd.mould_ref, pmd.compound_code, pmd.spp_ref,
+			pmd.mould_status, pmd.is_active, pmd.noof_cavities, pmd.cure_time,
+			pmd.no_of_piece, pmd.no_of_cavity_per_blank, pmd.shell_weight,
+			pmd.pot_residue, pmd.avg_blank_wtproduct_gms, pmd.wtpiece_avg_gms,
+			pmd.wtlift_avg_gms, pmd.requires_customer_inspection, pmd.customer,
+			pmd.customer_qc_template, pmd.modified
+		FROM `tabProduct Mould Definition` pmd
+		WHERE {filters}
+	""", as_dict=True)
+
+	for d in defs:
+		d["operations"] = frappe.get_all(
+			"Product Mould Operation",
+			filters={"parent": d.name},
+			fields=["operation", "is_mandatory", "notes", "idx"],
+			order_by="idx",
+		)
+		d["blank_specifications"] = frappe.get_all(
+			"Blank Specification",
+			filters={"parent": d.name},
+			fields=[
+				"blank_type", "blank_width_mm", "blank_length_mm", "blank_thickness_mm",
+				"no_of_piece", "wtpiece_min_gms", "wtpiece_max_gms", "wtpiece_avg_gms",
+				"wtlift_min_gms", "wtlift_max_gms", "wtlift_avg_gms"
+			]
+		)
+
+	return defs
 
 
 def get_work_plan_item_targets(last_sync_time=None):
