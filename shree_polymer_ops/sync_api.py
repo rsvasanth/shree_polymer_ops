@@ -896,9 +896,10 @@ def get_mould_specifications(last_sync_time=None):
 def get_product_mould_definitions(last_sync_time=None):
 	"""Master records for Console Product Mould Definition mirror.
 
-	Superset of Mould Specification: carries the moulding parameters plus the
-	ordered finishing operations and the customer-inspection gate. Children
-	(operations + blank specifications) are fetched inline per record.
+	Superset of Mould Specification: moulding parameters + ordered finishing
+	operations. The customer-inspection gate now lives PER OPERATION on each
+	Product Mould Operation child row (requires_customer_inspection +
+	qc_template); the parent-level customer fields were removed.
 	"""
 	filters = "1=1"
 	if last_sync_time:
@@ -910,8 +911,7 @@ def get_product_mould_definitions(last_sync_time=None):
 			pmd.mould_status, pmd.is_active, pmd.noof_cavities, pmd.cure_time,
 			pmd.no_of_piece, pmd.no_of_cavity_per_blank, pmd.shell_weight,
 			pmd.pot_residue, pmd.avg_blank_wtproduct_gms, pmd.wtpiece_avg_gms,
-			pmd.wtlift_avg_gms, pmd.requires_customer_inspection, pmd.customer,
-			pmd.customer_qc_template, pmd.modified
+			pmd.wtlift_avg_gms, pmd.modified
 		FROM `tabProduct Mould Definition` pmd
 		WHERE {filters}
 	""", as_dict=True)
@@ -920,7 +920,11 @@ def get_product_mould_definitions(last_sync_time=None):
 		d["operations"] = frappe.get_all(
 			"Product Mould Operation",
 			filters={"parent": d.name},
-			fields=["operation", "is_mandatory", "notes", "idx"],
+			fields=[
+				"operation", "is_mandatory", "notes",
+				"requires_customer_inspection", "qc_template",
+				"idx",
+			],
 			order_by="idx",
 		)
 		d["blank_specifications"] = frappe.get_all(
