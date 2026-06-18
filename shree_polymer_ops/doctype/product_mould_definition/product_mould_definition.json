@@ -10,6 +10,7 @@
     "field_order": [
         "mould_identity_section",
         "mould_ref",
+        "mould_item_name",
         "spp_ref",
         "compound_code",
         "part_no",
@@ -51,7 +52,8 @@
     ],
     "fields": [
         {"fieldname": "mould_identity_section", "fieldtype": "Section Break", "label": "Mould"},
-        {"fieldname": "mould_ref", "fieldtype": "Link", "options": "Asset", "label": "Mould Ref", "in_list_view": 1, "in_standard_filter": 1, "reqd": 1},
+        {"fieldname": "mould_ref", "fieldtype": "Link", "options": "Asset", "label": "Mould Ref (Asset)", "in_list_view": 1, "in_standard_filter": 1, "reqd": 1},
+        {"fieldname": "mould_item_name", "fieldtype": "Data", "label": "Mould Item Name", "in_list_view": 1, "in_standard_filter": 1, "read_only": 1, "description": "Auto-filled from Asset.item_code. Lookup key used by Console business layer (MLD-xxx)."},
         {"fieldname": "spp_ref", "fieldtype": "Link", "options": "Item", "label": "Product (SPP Ref)", "in_list_view": 1, "in_standard_filter": 1},
         {"fieldname": "compound_code", "fieldtype": "Link", "options": "Item", "label": "Compound Code"},
         {"fieldname": "part_no", "fieldtype": "Data", "label": "Part No"},

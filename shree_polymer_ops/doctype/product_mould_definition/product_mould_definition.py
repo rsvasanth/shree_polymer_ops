@@ -16,10 +16,26 @@ class ProductMouldDefinition(Document):
     """
 
     def validate(self):
+        self._autofill_mould_item_name()
         self._guard_unique_mould()
         self._autofill_operations_from_f_bom_if_empty()
         self._guard_no_terminal_steps()
         self._guard_shell_fields()
+
+    def _autofill_mould_item_name(self):
+        """Derive mould_item_name from Asset.item_code on every save.
+
+        PMD.mould_ref is Link → Asset (stores Asset.name, e.g. ACC-ASS-...),
+        but the Console business layer keys lookups on the Item Name (e.g.
+        MLD-5044-C) — that's what MPE / inspection payloads pass. Keeping
+        both fields means callers can use whichever they have.
+        """
+        if not self.mould_ref:
+            self.mould_item_name = None
+            return
+        item_code = frappe.db.get_value("Asset", self.mould_ref, "item_code")
+        if item_code:
+            self.mould_item_name = item_code
 
     def _guard_shell_fields(self):
         if not self.has_shell:
