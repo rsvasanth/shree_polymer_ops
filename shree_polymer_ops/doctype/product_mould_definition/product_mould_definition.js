@@ -14,6 +14,12 @@ frappe.ui.form.on("Product Mould Definition", {
             () => _pull_from_f_bom(frm),
             __("Operations"),
         );
+
+        frm.add_custom_button(
+            __("Pull Shell from BOM"),
+            () => _pull_shell_from_bom(frm),
+            __("Shell"),
+        );
     },
 });
 
@@ -30,6 +36,54 @@ function _pull_from_f_bom(frm) {
         return;
     }
     _do_pull(frm, false);
+}
+
+function _pull_shell_from_bom(frm) {
+    if (!frm.doc.spp_ref) {
+        frappe.msgprint(__("Set Product (SPP Ref) first."));
+        return;
+    }
+    frappe.call({
+        method: "shree_polymer_ops.finishing.resolve_shell_for_pmd",
+        args: { spp_ref: frm.doc.spp_ref },
+        freeze: true,
+        freeze_message: __("Resolving Shell from BOM..."),
+        callback: ({ message }) => {
+            if (!message || !message.ok) {
+                frappe.msgprint({
+                    title: __("Could not resolve Shell"),
+                    indicator: "orange",
+                    message: (message && message.error) || __("Unknown error."),
+                });
+                return;
+            }
+            if (!message.has_shell) {
+                frappe.confirm(
+                    __("No Shell-group item found on the active BOM for <b>{0}</b>.<br>Clear Has Shell on this PMD?",
+                        [frappe.utils.escape_html(frm.doc.spp_ref)]),
+                    () => {
+                        frm.set_value("has_shell", 0);
+                        frm.set_value("shell_item", null);
+                        frappe.show_alert({ message: __("Shell cleared."), indicator: "blue" });
+                    },
+                );
+                return;
+            }
+            frappe.confirm(
+                __("Found Shell item <b>{0}</b> on BOM <b>{1}</b>.<br>Apply to this PMD?",
+                    [frappe.utils.escape_html(message.shell_item),
+                     frappe.utils.escape_html(message.source_bom)]),
+                () => {
+                    frm.set_value("has_shell", 1);
+                    frm.set_value("shell_item", message.shell_item);
+                    frappe.show_alert({
+                        message: __("Shell item set. Enter Shell Weight (gms / piece) and Save."),
+                        indicator: "green",
+                    });
+                },
+            );
+        },
+    });
 }
 
 function _do_pull(frm, replace_existing) {

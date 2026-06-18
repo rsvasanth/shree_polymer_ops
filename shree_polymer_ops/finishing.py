@@ -207,6 +207,34 @@ def _resolve_f_item_via_bom_ops(spp_ref):
     return rows[0].f_item, rows[0].f_bom
 
 
+def _resolve_shell_from_bom(spp_ref):
+    """Walk the T-item's active+default BOM children for a Shell-group Item.
+
+    Legacy parity: a product "has a shell" iff its active BOM has a child
+    item with `Item.item_group = 'Shell'`. Returns (shell_item, t_bom) or
+    (None, None) if there's no active T-BOM or no Shell child.
+    """
+    if not spp_ref:
+        return None, None
+    row = frappe.db.sql(
+        """SELECT BI.item_code AS shell_item, B.name AS t_bom
+           FROM `tabBOM` B
+           JOIN `tabBOM Item` BI ON BI.parent = B.name
+           JOIN `tabItem` I      ON I.name = BI.item_code
+           WHERE B.item = %s
+             AND COALESCE(B.is_active, 0) = 1
+             AND COALESCE(B.is_default, 0) = 1
+             AND I.item_group = 'Shell'
+           ORDER BY B.modified DESC
+           LIMIT 1""",
+        (spp_ref,),
+        as_dict=True,
+    )
+    if not row:
+        return None, None
+    return row[0].shell_item, row[0].t_bom
+
+
 def _f_bom_operations_ordered(bom_name):
     """Ordered finishing operations from a BOM's `tabBOM Operation` child table,
     filtered to remove terminal + non-finishing ops."""
@@ -275,12 +303,14 @@ def seed_pmds_from_mould_specs(dry_run=0):
 
         f_item, source_bom = _resolve_f_item_via_bom_ops(ms.spp_ref)
         ops = _f_bom_operations_ordered(source_bom)
+        shell_item, _shell_bom = _resolve_shell_from_bom(ms.spp_ref)
 
         if dry:
             details.append({
                 "mould_ref": ms.mould_ref, "spp_ref": ms.spp_ref,
                 "f_item": f_item, "source_bom": source_bom,
                 "operations": ops, "blank_spec_rows": len(ms.blank_specifications or []),
+                "shell_item": shell_item, "shell_weight": ms.shell_weight,
             })
             if ops:
                 with_ops += 1
@@ -292,6 +322,10 @@ def seed_pmds_from_mould_specs(dry_run=0):
         pmd = frappe.new_doc("Product Mould Definition")
         for f in _PMD_PHYSICS_FIELDS:
             pmd.set(f, ms.get(f))
+
+        if shell_item and ms.shell_weight and float(ms.shell_weight) > 0:
+            pmd.has_shell = 1
+            pmd.shell_item = shell_item
 
         for row in (ms.get("blank_specifications") or []):
             data = {k: v for k, v in row.as_dict().items() if k not in _PMD_CHILD_STRIP}
@@ -372,3 +406,46 @@ def resolve_f_bom_for_pmd(spp_ref):
         "source_bom": source_bom,
         "operations": ops,
     }
+
+
+@frappe.whitelist()
+def resolve_shell_for_pmd(spp_ref):
+    """Form helper: resolve has_shell + shell_item from the T-item's active BOM.
+
+    Called by the "Pull Shell from BOM" button. Returns the data for the JS
+    to apply on confirm; does NOT mutate the document.
+
+    Returns:
+        {ok: True, has_shell: 1, shell_item, source_bom}  — when a Shell-group
+        child is found on the T-BOM.
+        {ok: True, has_shell: 0, source_bom}              — T-BOM exists but no
+        Shell child (legacy-faithful: no shell for this product).
+        {ok: False, error: "..."}                          — no usable T-BOM.
+    """
+    if not spp_ref:
+        return {"ok": False, "error": "Set Product (SPP Ref) first."}
+
+    shell_item, t_bom = _resolve_shell_from_bom(spp_ref)
+    if shell_item:
+        return {
+            "ok": True,
+            "has_shell": 1,
+            "shell_item": shell_item,
+            "source_bom": t_bom,
+        }
+
+    # No Shell child — but we still want to confirm a T-BOM exists, otherwise
+    # the user's product may be missing its BOM entirely.
+    has_t_bom = frappe.db.exists(
+        "BOM",
+        {"item": spp_ref, "is_active": 1, "is_default": 1},
+    )
+    if not has_t_bom:
+        return {
+            "ok": False,
+            "error": (
+                f"No active default BOM found for {spp_ref}. Set up the T-item "
+                f"BOM first, then try again."
+            ),
+        }
+    return {"ok": True, "has_shell": 0, "source_bom": None}

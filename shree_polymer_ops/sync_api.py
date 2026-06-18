@@ -909,7 +909,8 @@ def get_product_mould_definitions(last_sync_time=None):
 		SELECT
 			pmd.name, pmd.naming_id, pmd.mould_ref, pmd.compound_code, pmd.spp_ref,
 			pmd.mould_status, pmd.is_active, pmd.noof_cavities, pmd.cure_time,
-			pmd.no_of_piece, pmd.no_of_cavity_per_blank, pmd.shell_weight,
+			pmd.no_of_piece, pmd.no_of_cavity_per_blank,
+			pmd.has_shell, pmd.shell_item, pmd.shell_weight,
 			pmd.pot_residue, pmd.avg_blank_wtproduct_gms, pmd.wtpiece_avg_gms,
 			pmd.wtlift_avg_gms, pmd.modified
 		FROM `tabProduct Mould Definition` pmd

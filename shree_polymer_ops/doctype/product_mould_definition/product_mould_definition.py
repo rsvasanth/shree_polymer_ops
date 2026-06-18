@@ -19,6 +19,18 @@ class ProductMouldDefinition(Document):
         self._guard_unique_mould()
         self._autofill_operations_from_f_bom_if_empty()
         self._guard_no_terminal_steps()
+        self._guard_shell_fields()
+
+    def _guard_shell_fields(self):
+        if not self.has_shell:
+            self.shell_item = None
+            return
+        if not self.shell_item:
+            frappe.throw("Shell Item is required when Has Shell is checked.")
+        if not (self.shell_weight and float(self.shell_weight) > 0):
+            frappe.throw(
+                "Shell Weight (gms / piece) must be greater than zero when Has Shell is checked."
+            )
 
     def _autofill_operations_from_f_bom_if_empty(self):
         """Safety-net: if the operations grid is empty and spp_ref is set,
