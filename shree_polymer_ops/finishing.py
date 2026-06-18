@@ -207,6 +207,34 @@ def _resolve_f_item_via_bom_ops(spp_ref):
     return rows[0].f_item, rows[0].f_bom
 
 
+def _resolve_compound_from_bom(spp_ref):
+    """Walk the T-item's active+default BOM children for a Compound-group Item.
+
+    T-BOMs carry exactly one Compound child (the rubber the product is moulded
+    from) plus zero or one Shell child. Returns (compound_item, t_bom) or
+    (None, None) if there's no active T-BOM or no Compound child.
+    """
+    if not spp_ref:
+        return None, None
+    row = frappe.db.sql(
+        """SELECT BI.item_code AS compound_item, B.name AS t_bom
+           FROM `tabBOM` B
+           JOIN `tabBOM Item` BI ON BI.parent = B.name
+           JOIN `tabItem` I      ON I.name = BI.item_code
+           WHERE B.item = %s
+             AND COALESCE(B.is_active, 0) = 1
+             AND COALESCE(B.is_default, 0) = 1
+             AND I.item_group = 'Compound'
+           ORDER BY BI.idx ASC
+           LIMIT 1""",
+        (spp_ref,),
+        as_dict=True,
+    )
+    if not row:
+        return None, None
+    return row[0].compound_item, row[0].t_bom
+
+
 def _resolve_shell_from_bom(spp_ref):
     """Walk the T-item's active+default BOM children for a Shell-group Item.
 
@@ -449,3 +477,38 @@ def resolve_shell_for_pmd(spp_ref):
             ),
         }
     return {"ok": True, "has_shell": 0, "source_bom": None}
+
+
+@frappe.whitelist()
+def resolve_bom_defaults_for_pmd(spp_ref):
+    """Form helper: resolve compound + shell defaults from the T-item's active BOM.
+
+    Called from the PMD form when the user picks/changes Product (SPP Ref).
+    Bundles the compound + shell resolvers so the form makes one round-trip.
+
+    Returns:
+        {ok: True, compound_code, has_shell, shell_item, source_bom}
+        {ok: False, error: "..."}                — no usable T-BOM
+    """
+    if not spp_ref:
+        return {"ok": False, "error": "Set Product (SPP Ref) first."}
+
+    compound_item, t_bom = _resolve_compound_from_bom(spp_ref)
+    shell_item, shell_bom = _resolve_shell_from_bom(spp_ref)
+
+    if not t_bom and not shell_bom:
+        return {
+            "ok": False,
+            "error": (
+                f"No active default BOM found for {spp_ref}. Set up the T-item "
+                f"BOM first, then try again."
+            ),
+        }
+
+    return {
+        "ok": True,
+        "compound_code": compound_item,
+        "has_shell": 1 if shell_item else 0,
+        "shell_item": shell_item,
+        "source_bom": t_bom or shell_bom,
+    }
