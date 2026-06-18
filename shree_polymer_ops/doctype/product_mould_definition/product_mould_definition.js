@@ -21,6 +21,57 @@ frappe.ui.form.on("Product Mould Definition", {
             __("Shell"),
         );
     },
+
+    spp_ref(frm) {
+        // Auto-fill compound_code + shell fields from the T-item's active BOM
+        // when the user picks/changes Product (SPP Ref). Only fires when the
+        // user actually changed the field; skipped on doc load. We don't
+        // clobber compound_code if the user has already typed one in this
+        // session — only fill empty fields, except for shell which is the
+        // BOM's authoritative answer.
+        if (!frm.doc.spp_ref) return;
+        if (frm.is_new() === undefined) return;  // initial render
+
+        frappe.call({
+            method: "shree_polymer_ops.finishing.resolve_bom_defaults_for_pmd",
+            args: { spp_ref: frm.doc.spp_ref },
+            callback: ({ message }) => {
+                if (!message || !message.ok) {
+                    // Don't nag the user with a popup on every pick; just log.
+                    // The explicit "Pull from F-BOM" / "Pull Shell from BOM"
+                    // buttons surface the same error verbosely if needed.
+                    return;
+                }
+                let changed = [];
+                if (message.compound_code && !frm.doc.compound_code) {
+                    frm.set_value("compound_code", message.compound_code);
+                    changed.push(__("Compound: {0}", [message.compound_code]));
+                }
+                // Shell is BOM-authoritative — overwrite even if user set it
+                // by hand, since the BOM is the source of truth for "what
+                // shell does this product consume."
+                if (message.has_shell) {
+                    if (frm.doc.has_shell !== 1 || frm.doc.shell_item !== message.shell_item) {
+                        frm.set_value("has_shell", 1);
+                        frm.set_value("shell_item", message.shell_item);
+                        changed.push(__("Shell: {0}", [message.shell_item]));
+                    }
+                } else if (frm.doc.has_shell) {
+                    // Product changed to one with no shell — clear stale shell data.
+                    frm.set_value("has_shell", 0);
+                    frm.set_value("shell_item", null);
+                    changed.push(__("Shell cleared"));
+                }
+                if (changed.length) {
+                    frappe.show_alert({
+                        message: __("Auto-filled from {0}: {1}",
+                            [message.source_bom, changed.join(", ")]),
+                        indicator: "blue",
+                    });
+                }
+            },
+        });
+    },
 });
 
 function _pull_from_f_bom(frm) {
