@@ -124,3 +124,328 @@ def _dummy_complete_job_cards(work_order, qty, batch_code):
             jc.save(ignore_permissions=True)
         except Exception:
             frappe.log_error(title=f"PDIR dummy job card {jc_name} failed", message=frappe.get_traceback())
+
+
+# ---------------------------------------------------------------------------
+# Product Mould Definition seeder
+# ---------------------------------------------------------------------------
+#
+# Bulk-creates Ops Product Mould Definition records from Ops Mould Specification
+# + native BOMs. Console's finishing_pmd_seeder uses an extracted JSON because
+# Console doesn't host BOMs natively; on Ops we have both Mould Specification
+# and BOM as native data, so the lookup is direct.
+#
+# Idempotent: skips a mould that already has a PMD.
+
+# Mould Spec scalar fields copied verbatim into the PMD superset.
+_PMD_PHYSICS_FIELDS = [
+    "naming_id", "mould_ref", "spp_ref", "compound_code", "mould_status",
+    "part_no", "is_active",
+    "noof_cavities", "cure_time", "no_of_piece", "no_of_cavity_per_blank",
+    "low_pressure_setting", "high_pressure_setting",
+    "top_plate_temp", "bottom_plate_temp", "shell_weight", "pot_residue",
+    "avg_blank_wtproduct_gms",
+    "wtpiece_max_gms", "wtpiece_avg_gms", "wtpiece_min_gms", "wtlift_avg_gms",
+    "blank_length", "blank_width", "blank_type", "blank_thickness",
+]
+
+# Child rows have framework-managed names we must NOT copy.
+_PMD_CHILD_STRIP = {
+    "name", "parent", "parentfield", "parenttype", "idx", "creation",
+    "modified", "modified_by", "owner", "docstatus",
+}
+
+# Operations excluded from a PMD: terminal steps (always-appended by the
+# finishing flow) + non-finishing legacy ops that sometimes appear on F-BOMs.
+_PMD_DENY_OPS = {
+    "final visual inspection", "pdir",
+    "batch", "master batch mixing", "final batch mixing",
+    "moulding", "deflashing", "packing", "sheet", "sheeting",
+    "test operation",
+}
+
+
+def _resolve_f_item_via_bom_ops(spp_ref):
+    """Reverse-BOM lookup on Ops: given a Mould Spec spp_ref (a T-item), find
+    the F-item BOM via a two-hop chain.
+
+    Ops master data threads:
+        T-item   (Mould Spec.spp_ref — moulded output)
+          │  consumed by
+          ▼
+        P-BOM   (active+default, parent = P-item)
+          │  P-item parent
+          ▼
+        F-BOM   (active+default, parent LIKE 'F%')
+                 — its operations are what the PMD lists
+
+    Implemented as one SQL: join BOM Item rows where item_code = spp_ref to
+    their parent P-BOM, then join that P-item to any F-BOM that consumes it.
+    Returns (f_item, f_bom) or (None, None).
+    """
+    if not spp_ref:
+        return None, None
+    rows = frappe.db.sql(
+        """SELECT BF.item AS f_item, BF.name AS f_bom
+           FROM `tabBOM` BP
+           JOIN `tabBOM Item` BIP ON BIP.parent = BP.name
+           JOIN `tabBOM Item` BIF ON BIF.item_code = BP.item
+           JOIN `tabBOM` BF       ON BF.name = BIF.parent
+           WHERE BIP.item_code = %s
+             AND COALESCE(BP.is_active, 0) = 1
+             AND COALESCE(BP.is_default, 0) = 1
+             AND COALESCE(BF.is_active, 0) = 1
+             AND COALESCE(BF.is_default, 0) = 1
+             AND BF.item LIKE 'F%%'
+           ORDER BY BF.modified DESC
+           LIMIT 1""",
+        (spp_ref,),
+        as_dict=True,
+    )
+    if not rows:
+        return None, None
+    return rows[0].f_item, rows[0].f_bom
+
+
+def _resolve_shell_from_bom(spp_ref):
+    """Walk the T-item's active+default BOM children for a Shell-group Item.
+
+    Legacy parity: a product "has a shell" iff its active BOM has a child
+    item with `Item.item_group = 'Shell'`. Returns (shell_item, t_bom) or
+    (None, None) if there's no active T-BOM or no Shell child.
+    """
+    if not spp_ref:
+        return None, None
+    row = frappe.db.sql(
+        """SELECT BI.item_code AS shell_item, B.name AS t_bom
+           FROM `tabBOM` B
+           JOIN `tabBOM Item` BI ON BI.parent = B.name
+           JOIN `tabItem` I      ON I.name = BI.item_code
+           WHERE B.item = %s
+             AND COALESCE(B.is_active, 0) = 1
+             AND COALESCE(B.is_default, 0) = 1
+             AND I.item_group = 'Shell'
+           ORDER BY B.modified DESC
+           LIMIT 1""",
+        (spp_ref,),
+        as_dict=True,
+    )
+    if not row:
+        return None, None
+    return row[0].shell_item, row[0].t_bom
+
+
+def _f_bom_operations_ordered(bom_name):
+    """Ordered finishing operations from a BOM's `tabBOM Operation` child table,
+    filtered to remove terminal + non-finishing ops."""
+    if not bom_name:
+        return []
+    rows = frappe.db.sql(
+        """SELECT operation
+           FROM `tabBOM Operation`
+           WHERE parent = %s
+           ORDER BY idx""",
+        (bom_name,),
+        as_dict=True,
+    )
+    out = []
+    seen = set()
+    for r in rows:
+        op = (r.operation or "").strip()
+        if not op:
+            continue
+        if op.lower() in _PMD_DENY_OPS:
+            continue
+        if op.lower().endswith("inspection") or op.lower().endswith("mixing"):
+            continue
+        if op in seen:
+            continue
+        out.append(op)
+        seen.add(op)
+    return out
+
+
+@frappe.whitelist()
+def seed_pmds_from_mould_specs(dry_run=0):
+    """Bulk-create Ops Product Mould Definitions from Mould Specifications.
+
+    For every Mould Specification:
+      - Skip if a PMD already exists for the mould_ref (idempotent).
+      - Build a new PMD copying the physics fields + blank_specifications.
+      - Reverse-BOM lookup the F-item from spp_ref (active+default BOM whose
+        parent item LIKE 'F%' AND has spp_ref as a BOM Item).
+      - Read that F-BOM's ordered operations (filtered), append as PMD ops.
+      - If ops were found: set seeded_from_bom=1, source_bom=<BOM name>.
+
+    Pass dry_run=1 to see the summary without writing anything.
+
+    Returns a dict summary; the per-mould detail is in `details` when dry_run.
+    """
+    dry = bool(int(dry_run))
+
+    created = 0
+    skipped_exists = 0
+    with_ops = 0
+    without_ops = 0
+    details = []
+
+    for ms_name in frappe.get_all("Mould Specification", pluck="name"):
+        ms = frappe.get_doc("Mould Specification", ms_name)
+        if not ms.mould_ref:
+            continue
+
+        existing = frappe.db.get_value(
+            "Product Mould Definition", {"mould_ref": ms.mould_ref}, "name"
+        )
+        if existing:
+            skipped_exists += 1
+            continue
+
+        f_item, source_bom = _resolve_f_item_via_bom_ops(ms.spp_ref)
+        ops = _f_bom_operations_ordered(source_bom)
+        shell_item, _shell_bom = _resolve_shell_from_bom(ms.spp_ref)
+
+        if dry:
+            details.append({
+                "mould_ref": ms.mould_ref, "spp_ref": ms.spp_ref,
+                "f_item": f_item, "source_bom": source_bom,
+                "operations": ops, "blank_spec_rows": len(ms.blank_specifications or []),
+                "shell_item": shell_item, "shell_weight": ms.shell_weight,
+            })
+            if ops:
+                with_ops += 1
+            else:
+                without_ops += 1
+            created += 1
+            continue
+
+        pmd = frappe.new_doc("Product Mould Definition")
+        for f in _PMD_PHYSICS_FIELDS:
+            pmd.set(f, ms.get(f))
+
+        if shell_item and ms.shell_weight and float(ms.shell_weight) > 0:
+            pmd.has_shell = 1
+            pmd.shell_item = shell_item
+
+        for row in (ms.get("blank_specifications") or []):
+            data = {k: v for k, v in row.as_dict().items() if k not in _PMD_CHILD_STRIP}
+            pmd.append("blank_specifications", data)
+
+        for op in ops:
+            pmd.append("operations", {"operation": op, "is_mandatory": 1})
+
+        if ops:
+            pmd.seeded_from_bom = 1
+            pmd.source_bom = source_bom
+            with_ops += 1
+        else:
+            without_ops += 1
+
+        pmd.flags.ignore_links = True
+        pmd.insert(ignore_permissions=True)
+        created += 1
+
+    if not dry:
+        frappe.db.commit()
+
+    summary = {
+        "dry_run": dry,
+        "created": created,
+        "skipped_exists": skipped_exists,
+        "with_operations": with_ops,
+        "without_operations": without_ops,
+    }
+    if dry:
+        summary["details"] = details
+    print(f"[seed_pmds_from_mould_specs] {summary if not dry else {k: v for k, v in summary.items() if k != 'details'}}")
+    return summary
+
+
+@frappe.whitelist()
+def resolve_f_bom_for_pmd(spp_ref):
+    """Form helper: resolve the F-BOM + operations for a Mould Spec product.
+
+    Same two-hop chain as the bulk seeder (T -> P-BOM -> P -> F-BOM -> F),
+    same operation filter. Called by the "Pull from F-BOM" button on the
+    Product Mould Definition form — returns the data the JS should fill into
+    the operations grid, but does NOT mutate the document (the form does the
+    fill so the user can review + Save explicitly).
+
+    Returns:
+        {ok: True, f_item, source_bom, operations: [op_name, ...]}
+        or
+        {ok: False, error: "..."}
+    """
+    if not spp_ref:
+        return {"ok": False, "error": "Set Product (SPP Ref) first."}
+
+    f_item, source_bom = _resolve_f_item_via_bom_ops(spp_ref)
+    if not source_bom:
+        return {
+            "ok": False,
+            "error": (
+                f"No F-item BOM chain found for {spp_ref}. Expected an active default "
+                f"BOM that consumes {spp_ref} whose parent (P-item) is itself consumed "
+                f"by an active default BOM with an F-prefixed parent."
+            ),
+        }
+
+    ops = _f_bom_operations_ordered(source_bom)
+    if not ops:
+        return {
+            "ok": False, "f_item": f_item, "source_bom": source_bom,
+            "error": (
+                f"F-BOM {source_bom} has no finishing operations after filtering. "
+                f"Check its BOM Operation rows."
+            ),
+        }
+
+    return {
+        "ok": True,
+        "f_item": f_item,
+        "source_bom": source_bom,
+        "operations": ops,
+    }
+
+
+@frappe.whitelist()
+def resolve_shell_for_pmd(spp_ref):
+    """Form helper: resolve has_shell + shell_item from the T-item's active BOM.
+
+    Called by the "Pull Shell from BOM" button. Returns the data for the JS
+    to apply on confirm; does NOT mutate the document.
+
+    Returns:
+        {ok: True, has_shell: 1, shell_item, source_bom}  — when a Shell-group
+        child is found on the T-BOM.
+        {ok: True, has_shell: 0, source_bom}              — T-BOM exists but no
+        Shell child (legacy-faithful: no shell for this product).
+        {ok: False, error: "..."}                          — no usable T-BOM.
+    """
+    if not spp_ref:
+        return {"ok": False, "error": "Set Product (SPP Ref) first."}
+
+    shell_item, t_bom = _resolve_shell_from_bom(spp_ref)
+    if shell_item:
+        return {
+            "ok": True,
+            "has_shell": 1,
+            "shell_item": shell_item,
+            "source_bom": t_bom,
+        }
+
+    # No Shell child — but we still want to confirm a T-BOM exists, otherwise
+    # the user's product may be missing its BOM entirely.
+    has_t_bom = frappe.db.exists(
+        "BOM",
+        {"item": spp_ref, "is_active": 1, "is_default": 1},
+    )
+    if not has_t_bom:
+        return {
+            "ok": False,
+            "error": (
+                f"No active default BOM found for {spp_ref}. Set up the T-item "
+                f"BOM first, then try again."
+            ),
+        }
+    return {"ok": True, "has_shell": 0, "source_bom": None}
