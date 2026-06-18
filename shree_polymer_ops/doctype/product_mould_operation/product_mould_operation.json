@@ -14,7 +14,7 @@
             "label": "Operation",
             "options": "Operation",
             "reqd": 1,
-            "columns": 5
+            "columns": 3
         },
         {
             "default": "1",
@@ -22,14 +22,32 @@
             "fieldtype": "Check",
             "in_list_view": 1,
             "label": "Mandatory",
-            "columns": 2
+            "columns": 1
+        },
+        {
+            "default": "0",
+            "description": "When set, an SPP QC inspection (against the template below) must pass BEFORE this operation's pickup can be issued.",
+            "fieldname": "requires_customer_inspection",
+            "fieldtype": "Check",
+            "in_list_view": 1,
+            "label": "Cust Insp",
+            "columns": 1
+        },
+        {
+            "depends_on": "requires_customer_inspection",
+            "fieldname": "qc_template",
+            "fieldtype": "Link",
+            "in_list_view": 1,
+            "label": "SPP QC Template",
+            "options": "SPP Inspection Template",
+            "columns": 3
         },
         {
             "fieldname": "notes",
             "fieldtype": "Data",
             "in_list_view": 1,
             "label": "Notes",
-            "columns": 4
+            "columns": 3
         }
     ],
     "index_web_pages_for_search": 1,

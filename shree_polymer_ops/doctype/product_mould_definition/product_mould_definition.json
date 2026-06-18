@@ -45,11 +45,7 @@
         "blank_thickness",
         "blank_specifications",
         "operations_section",
-        "operations",
-        "customer_section",
-        "requires_customer_inspection",
-        "customer",
-        "customer_qc_template"
+        "operations"
     ],
     "fields": [
         {"fieldname": "mould_identity_section", "fieldtype": "Section Break", "label": "Mould"},
@@ -93,12 +89,7 @@
         {"fieldname": "blank_specifications", "fieldtype": "Table", "options": "Blank Specification", "label": "Blank Specifications"},
 
         {"fieldname": "operations_section", "fieldtype": "Section Break", "label": "Finishing Operations"},
-        {"fieldname": "operations", "fieldtype": "Table", "options": "Product Mould Operation", "label": "Operations", "description": "Ordered VARIABLE finishing operations. Final Visual Inspection and PDIR are fixed terminal steps appended by the flow and must NOT be listed here."},
-
-        {"fieldname": "customer_section", "fieldtype": "Section Break", "label": "Customer Inspection"},
-        {"fieldname": "requires_customer_inspection", "fieldtype": "Check", "default": "0", "label": "Requires Customer Inspection (pre-pickup gate)", "description": "When set, a customer inspection (using the template below) must be verified BEFORE material is issued into finishing."},
-        {"fieldname": "customer", "fieldtype": "Link", "options": "Customer", "label": "Customer", "depends_on": "requires_customer_inspection"},
-        {"fieldname": "customer_qc_template", "fieldtype": "Link", "options": "SPP Inspection Template", "label": "Customer QC Template", "depends_on": "requires_customer_inspection"}
+        {"fieldname": "operations", "fieldtype": "Table", "options": "Product Mould Operation", "label": "Operations", "description": "Ordered VARIABLE finishing operations. Final Visual Inspection and PDIR are fixed terminal steps appended by the flow and must NOT be listed here."}
     ],
     "index_web_pages_for_search": 1,
     "links": [],
