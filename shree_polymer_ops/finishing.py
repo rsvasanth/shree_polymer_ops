@@ -325,3 +325,50 @@ def seed_pmds_from_mould_specs(dry_run=0):
         summary["details"] = details
     print(f"[seed_pmds_from_mould_specs] {summary if not dry else {k: v for k, v in summary.items() if k != 'details'}}")
     return summary
+
+
+@frappe.whitelist()
+def resolve_f_bom_for_pmd(spp_ref):
+    """Form helper: resolve the F-BOM + operations for a Mould Spec product.
+
+    Same two-hop chain as the bulk seeder (T -> P-BOM -> P -> F-BOM -> F),
+    same operation filter. Called by the "Pull from F-BOM" button on the
+    Product Mould Definition form — returns the data the JS should fill into
+    the operations grid, but does NOT mutate the document (the form does the
+    fill so the user can review + Save explicitly).
+
+    Returns:
+        {ok: True, f_item, source_bom, operations: [op_name, ...]}
+        or
+        {ok: False, error: "..."}
+    """
+    if not spp_ref:
+        return {"ok": False, "error": "Set Product (SPP Ref) first."}
+
+    f_item, source_bom = _resolve_f_item_via_bom_ops(spp_ref)
+    if not source_bom:
+        return {
+            "ok": False,
+            "error": (
+                f"No F-item BOM chain found for {spp_ref}. Expected an active default "
+                f"BOM that consumes {spp_ref} whose parent (P-item) is itself consumed "
+                f"by an active default BOM with an F-prefixed parent."
+            ),
+        }
+
+    ops = _f_bom_operations_ordered(source_bom)
+    if not ops:
+        return {
+            "ok": False, "f_item": f_item, "source_bom": source_bom,
+            "error": (
+                f"F-BOM {source_bom} has no finishing operations after filtering. "
+                f"Check its BOM Operation rows."
+            ),
+        }
+
+    return {
+        "ok": True,
+        "f_item": f_item,
+        "source_bom": source_bom,
+        "operations": ops,
+    }
