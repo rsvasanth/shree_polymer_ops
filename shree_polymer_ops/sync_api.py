@@ -907,13 +907,14 @@ def get_product_mould_definitions(last_sync_time=None):
 
 	defs = frappe.db.sql(f"""
 		SELECT
-			pmd.name, pmd.naming_id, pmd.mould_ref, pmd.mould_item_name,
-			pmd.compound_code, pmd.spp_ref,
-			pmd.mould_status, pmd.is_active, pmd.noof_cavities, pmd.cure_time,
+			pmd.name, pmd.naming_id, pmd.mould_ref, pmd.mould_item_name, pmd.spp_ref,
+			pmd.mould_status, pmd.is_active, pmd.mould_type, pmd.mould_size,
+			pmd.noof_cavities, pmd.cure_time,
 			pmd.no_of_piece, pmd.no_of_cavity_per_blank,
-			pmd.has_shell, pmd.shell_item, pmd.shell_weight,
-			pmd.pot_residue, pmd.avg_blank_wtproduct_gms, pmd.wtpiece_avg_gms,
-			pmd.wtlift_avg_gms, pmd.modified
+			pmd.release_spray,
+			pmd.pot_residue, pmd.avg_blank_wtproduct_gms, pmd.avg_product_wt,
+			pmd.avg_mat_wt, pmd.one_no_qty_equal_kgs,
+			pmd.wtpiece_avg_gms, pmd.wtlift_avg_gms, pmd.modified
 		FROM `tabProduct Mould Definition` pmd
 		WHERE {filters}
 	""", as_dict=True)
@@ -927,6 +928,36 @@ def get_product_mould_definitions(last_sync_time=None):
 				"requires_customer_inspection", "qc_template",
 				"idx",
 			],
+			order_by="idx",
+		)
+		d["production_items"] = frappe.get_all(
+			"Product Mould Production Item",
+			filters={"parent": d.name},
+			fields=["item", "item_group", "idx"],
+			order_by="idx",
+		)
+		d["insert_specifications"] = frappe.get_all(
+			"Product Mould Insert Specification",
+			filters={"parent": d.name},
+			fields=["item_code", "item_group", "weight", "no_of_piece", "idx"],
+			order_by="idx",
+		)
+		d["required_certifications"] = frappe.get_all(
+			"Product Mould Certification",
+			filters={"parent": d.name},
+			fields=["certification", "notes", "idx"],
+			order_by="idx",
+		)
+		d["fixture_ref"] = frappe.get_all(
+			"PMD Fixture",
+			filters={"parent": d.name},
+			fields=["fixture", "idx"],
+			order_by="idx",
+		)
+		d["allowed_workstations"] = frappe.get_all(
+			"PMD Allowed Workstation",
+			filters={"parent": d.name},
+			fields=["workstation", "idx"],
 			order_by="idx",
 		)
 		d["blank_specifications"] = frappe.get_all(
