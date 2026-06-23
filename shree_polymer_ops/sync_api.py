@@ -913,7 +913,8 @@ def get_product_mould_definitions(last_sync_time=None):
 			pmd.no_of_piece, pmd.no_of_cavity_per_blank,
 			pmd.release_spray,
 			pmd.pot_residue, pmd.avg_blank_wtproduct_gms, pmd.avg_product_wt,
-			pmd.avg_mat_wt, pmd.wtpiece_avg_gms, pmd.wtlift_avg_gms, pmd.modified
+			pmd.avg_mat_wt, pmd.one_no_qty_equal_kgs,
+			pmd.wtpiece_avg_gms, pmd.wtlift_avg_gms, pmd.modified
 		FROM `tabProduct Mould Definition` pmd
 		WHERE {filters}
 	""", as_dict=True)
