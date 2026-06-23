@@ -11,3 +11,4 @@ shree_polymer_ops.patches.backfill_mes_log_idempotency_key
 # Patches added in this section will be executed after doctypes are migrated
 shree_polymer_ops.patches.create_finishing_operation_inventory_dimension
 shree_polymer_ops.patches.set_asset_title_field_to_item_code
+shree_polymer_ops.patches.rename_pmd_to_item_mould_and_drop_shell_scalars

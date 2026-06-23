@@ -263,6 +263,44 @@ def _resolve_shell_from_bom(spp_ref):
     return row[0].shell_item, row[0].t_bom
 
 
+def _pmd_material_rows(spp_ref, shell_weight=0):
+    """Build the Section C (Production Items) + Section E (Insert Specification)
+    rows for a PMD from the T-item's active BOM.
+
+    - Production Items = compound row + shell row (item + item_group), the raw
+      materials consumed at moulding. item_group is set explicitly (fetch_from
+      only fires in the form UI, not on programmatic insert).
+    - Insert Specification = the shell row (item_code, weight gms/piece,
+      no_of_piece=1) — this is where the shell's per-piece weight now lives
+      (the value MPE multiplies by lifts x cavities).
+
+    Returns (production_items, insert_specs) as lists of dicts.
+    """
+    from frappe.utils import flt
+
+    production_items, insert_specs = [], []
+    compound_item, _ = _resolve_compound_from_bom(spp_ref)
+    shell_item, _ = _resolve_shell_from_bom(spp_ref)
+
+    if compound_item:
+        production_items.append({
+            "item": compound_item,
+            "item_group": frappe.db.get_value("Item", compound_item, "item_group"),
+        })
+    if shell_item:
+        production_items.append({
+            "item": shell_item,
+            "item_group": frappe.db.get_value("Item", shell_item, "item_group"),
+        })
+        insert_specs.append({
+            "item_code": shell_item,
+            "item_group": frappe.db.get_value("Item", shell_item, "item_group"),
+            "weight": flt(shell_weight),
+            "no_of_piece": 1,
+        })
+    return production_items, insert_specs
+
+
 def _f_bom_operations_ordered(bom_name):
     """Ordered finishing operations from a BOM's `tabBOM Operation` child table,
     filtered to remove terminal + non-finishing ops."""
@@ -331,14 +369,15 @@ def seed_pmds_from_mould_specs(dry_run=0):
 
         f_item, source_bom = _resolve_f_item_via_bom_ops(ms.spp_ref)
         ops = _f_bom_operations_ordered(source_bom)
-        shell_item, _shell_bom = _resolve_shell_from_bom(ms.spp_ref)
+        production_items, insert_specs = _pmd_material_rows(ms.spp_ref, ms.shell_weight)
 
         if dry:
             details.append({
                 "mould_ref": ms.mould_ref, "spp_ref": ms.spp_ref,
                 "f_item": f_item, "source_bom": source_bom,
                 "operations": ops, "blank_spec_rows": len(ms.blank_specifications or []),
-                "shell_item": shell_item, "shell_weight": ms.shell_weight,
+                "production_items": [r["item"] for r in production_items],
+                "insert_specs": [r["item_code"] for r in insert_specs],
             })
             if ops:
                 with_ops += 1
@@ -351,9 +390,10 @@ def seed_pmds_from_mould_specs(dry_run=0):
         for f in _PMD_PHYSICS_FIELDS:
             pmd.set(f, ms.get(f))
 
-        if shell_item and ms.shell_weight and float(ms.shell_weight) > 0:
-            pmd.has_shell = 1
-            pmd.shell_item = shell_item
+        for r in production_items:
+            pmd.append("production_items", r)
+        for r in insert_specs:
+            pmd.append("insert_specifications", r)
 
         for row in (ms.get("blank_specifications") or []):
             data = {k: v for k, v in row.as_dict().items() if k not in _PMD_CHILD_STRIP}
@@ -437,59 +477,24 @@ def resolve_f_bom_for_pmd(spp_ref):
 
 
 @frappe.whitelist()
-def resolve_shell_for_pmd(spp_ref):
-    """Form helper: resolve has_shell + shell_item from the T-item's active BOM.
+def resolve_bom_defaults_for_pmd(spp_ref, shell_weight=0):
+    """Form helper: resolve the Production Items + Insert Specification rows
+    for a PMD from the T-item's active BOM.
 
-    Called by the "Pull Shell from BOM" button. Returns the data for the JS
-    to apply on confirm; does NOT mutate the document.
+    Called from the PMD form when the user picks/changes Product (SPP Ref),
+    and by the "Pull from BOM" button. Returns the rows the JS should fill
+    into the Section C / Section E grids; does NOT mutate the document.
 
-    Returns:
-        {ok: True, has_shell: 1, shell_item, source_bom}  — when a Shell-group
-        child is found on the T-BOM.
-        {ok: True, has_shell: 0, source_bom}              — T-BOM exists but no
-        Shell child (legacy-faithful: no shell for this product).
-        {ok: False, error: "..."}                          — no usable T-BOM.
-    """
-    if not spp_ref:
-        return {"ok": False, "error": "Set Product (SPP Ref) first."}
-
-    shell_item, t_bom = _resolve_shell_from_bom(spp_ref)
-    if shell_item:
-        return {
-            "ok": True,
-            "has_shell": 1,
-            "shell_item": shell_item,
-            "source_bom": t_bom,
-        }
-
-    # No Shell child — but we still want to confirm a T-BOM exists, otherwise
-    # the user's product may be missing its BOM entirely.
-    has_t_bom = frappe.db.exists(
-        "BOM",
-        {"item": spp_ref, "is_active": 1, "is_default": 1},
-    )
-    if not has_t_bom:
-        return {
-            "ok": False,
-            "error": (
-                f"No active default BOM found for {spp_ref}. Set up the T-item "
-                f"BOM first, then try again."
-            ),
-        }
-    return {"ok": True, "has_shell": 0, "source_bom": None}
-
-
-@frappe.whitelist()
-def resolve_bom_defaults_for_pmd(spp_ref):
-    """Form helper: resolve compound + shell defaults from the T-item's active BOM.
-
-    Called from the PMD form when the user picks/changes Product (SPP Ref).
-    Bundles the compound + shell resolvers so the form makes one round-trip.
+    The shell insert's weight is taken from the shell_weight arg (whatever the
+    user has already entered on the form) so re-resolving doesn't wipe it; the
+    seeder passes Mould Spec.shell_weight instead.
 
     Returns:
-        {ok: True, compound_code, has_shell, shell_item, source_bom}
+        {ok: True, source_bom, production_items: [...], insert_specs: [...]}
         {ok: False, error: "..."}                — no usable T-BOM
     """
+    from frappe.utils import flt
+
     if not spp_ref:
         return {"ok": False, "error": "Set Product (SPP Ref) first."}
 
@@ -505,10 +510,10 @@ def resolve_bom_defaults_for_pmd(spp_ref):
             ),
         }
 
+    production_items, insert_specs = _pmd_material_rows(spp_ref, flt(shell_weight))
     return {
         "ok": True,
-        "compound_code": compound_item,
-        "has_shell": 1 if shell_item else 0,
-        "shell_item": shell_item,
         "source_bom": t_bom or shell_bom,
+        "production_items": production_items,
+        "insert_specs": insert_specs,
     }

@@ -3,32 +3,42 @@
 
 import frappe
 from frappe.model.document import Document
+from frappe.utils import flt
 
 
 class ProductMouldDefinition(Document):
     """Ops master — superset / evolution of Mould Specification, keyed by mould.
 
     Carries every Mould Specification parameter (Asset/Item links, cavities,
-    pressures, plate temps, weights, blank specifications) PLUS the ordered
-    finishing operations (P -> F route) and a pre-pickup customer-inspection
-    gate. This is the master record; Console mirrors it as
-    'Console Product Mould Definition' via master sync.
+    pressures, plate temps, weights, blank/preform specifications) PLUS the
+    Production Items table (raw materials incl. shell), Insert Specification
+    (per-insert weights), finishing operations (P -> F route), and moulding
+    specification (allowed workstations + required certifications). This is
+    the master record; Console mirrors it as 'Console Product Mould
+    Definition' via master sync.
+
+    Naming: autoname = format:{spp_ref}{mould_item_name} (e.g. T5035MLD-5035-A).
+    mould_item_name must be resolved in before_naming (which runs before the
+    autoname expression is evaluated) — validate runs too late for naming.
     """
+
+    def before_naming(self):
+        self._autofill_mould_item_name()
 
     def validate(self):
         self._autofill_mould_item_name()
         self._guard_unique_mould()
         self._autofill_operations_from_f_bom_if_empty()
         self._guard_no_terminal_steps()
-        self._guard_shell_fields()
+        self._calc_avg_mat_wt()
 
     def _autofill_mould_item_name(self):
-        """Derive mould_item_name from Asset.item_code on every save.
+        """Derive mould_item_name from Asset.item_code.
 
         PMD.mould_ref is Link → Asset (stores Asset.name, e.g. ACC-ASS-...),
         but the Console business layer keys lookups on the Item Name (e.g.
-        MLD-5044-C) — that's what MPE / inspection payloads pass. Keeping
-        both fields means callers can use whichever they have.
+        MLD-5044-C) — that's what MPE / inspection payloads pass, and it's
+        the second half of this record's name.
         """
         if not self.mould_ref:
             self.mould_item_name = None
@@ -37,16 +47,12 @@ class ProductMouldDefinition(Document):
         if item_code:
             self.mould_item_name = item_code
 
-    def _guard_shell_fields(self):
-        if not self.has_shell:
-            self.shell_item = None
-            return
-        if not self.shell_item:
-            frappe.throw("Shell Item is required when Has Shell is checked.")
-        if not (self.shell_weight and float(self.shell_weight) > 0):
-            frappe.throw(
-                "Shell Weight (gms / piece) must be greater than zero when Has Shell is checked."
-            )
+    def _calc_avg_mat_wt(self):
+        """Avg Mat Wt = Avg Blank Wt / Product (compound) + total insert weight
+        per piece (shell + any other inserts). Section D auto-calc.
+        """
+        insert_gms = sum(flt(r.weight) for r in (self.insert_specifications or []))
+        self.avg_mat_wt = flt(flt(self.avg_blank_wtproduct_gms) + insert_gms, 3)
 
     def _autofill_operations_from_f_bom_if_empty(self):
         """Safety-net: if the operations grid is empty and spp_ref is set,
