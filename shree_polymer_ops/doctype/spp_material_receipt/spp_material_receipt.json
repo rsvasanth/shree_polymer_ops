@@ -1,0 +1,127 @@
+{
+    "actions": [],
+    "allow_rename": 0,
+    "autoname": "naming_series:",
+    "creation": "2026-06-24 00:00:00.000000",
+    "docstatus": 0,
+    "doctype": "DocType",
+    "engine": "InnoDB",
+    "field_order": [
+        "naming_series",
+        "stock_entry",
+        "stock_entry_type",
+        "receipt_date",
+        "column_break_header",
+        "company",
+        "remarks",
+        "section_break_items",
+        "items"
+    ],
+    "fields": [
+        {
+            "fieldname": "naming_series",
+            "fieldtype": "Select",
+            "label": "Naming Series",
+            "options": "SMR-.YYYY.-.#####",
+            "default": "SMR-.YYYY.-.#####",
+            "hidden": 1
+        },
+        {
+            "fieldname": "stock_entry",
+            "fieldtype": "Link",
+            "label": "Stock Entry (Material Receipt)",
+            "options": "Stock Entry",
+            "reqd": 1,
+            "in_standard_filter": 1,
+            "unique": 1
+        },
+        {
+            "fetch_from": "stock_entry.stock_entry_type",
+            "fieldname": "stock_entry_type",
+            "fieldtype": "Data",
+            "label": "Stock Entry Type",
+            "read_only": 1
+        },
+        {
+            "fieldname": "receipt_date",
+            "fieldtype": "Date",
+            "label": "Receipt Date",
+            "default": "Today",
+            "reqd": 1,
+            "in_list_view": 1
+        },
+        {
+            "fieldname": "column_break_header",
+            "fieldtype": "Column Break"
+        },
+        {
+            "fieldname": "company",
+            "fieldtype": "Link",
+            "label": "Company",
+            "options": "Company",
+            "default": "Shree Polymer Products",
+            "reqd": 1
+        },
+        {
+            "fieldname": "remarks",
+            "fieldtype": "Small Text",
+            "label": "Remarks"
+        },
+        {
+            "fieldname": "section_break_items",
+            "fieldtype": "Section Break",
+            "label": "Batch Traceability"
+        },
+        {
+            "fieldname": "items",
+            "fieldtype": "Table",
+            "label": "Items",
+            "options": "SPP Material Receipt Item",
+            "reqd": 1
+        }
+    ],
+    "index_web_pages_for_search": 0,
+    "links": [
+        {
+            "link_doctype": "Stock Entry",
+            "link_fieldname": "stock_entry"
+        }
+    ],
+    "modified": "2026-06-24 00:00:00.000000",
+    "modified_by": "Administrator",
+    "module": "Shree Polymer Ops",
+    "name": "SPP Material Receipt",
+    "naming_rule": "By \"Naming Series\" field",
+    "owner": "Administrator",
+    "permissions": [
+        {
+            "create": 1,
+            "delete": 1,
+            "email": 1,
+            "export": 1,
+            "print": 1,
+            "read": 1,
+            "report": 1,
+            "role": "System Manager",
+            "share": 1,
+            "write": 1
+        },
+        {
+            "create": 1,
+            "email": 1,
+            "export": 1,
+            "print": 1,
+            "read": 1,
+            "report": 1,
+            "role": "Stock User",
+            "share": 1,
+            "write": 1
+        }
+    ],
+    "sort_field": "modified",
+    "sort_order": "DESC",
+    "states": [],
+    "title_field": "stock_entry",
+    "show_title_field_in_link": 1,
+    "track_changes": 1
+}

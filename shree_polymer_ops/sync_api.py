@@ -362,6 +362,7 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Blanking Bin": get_blanking_bins,
 		"Mould Specification": get_mould_specifications,
 		"Product Mould Definition": get_product_mould_definitions,
+		"SPP Material Receipt": get_spp_material_receipts,
 		"Work Plan Item Target": get_work_plan_item_targets,
 		"Asset": get_assets,
 	}
@@ -971,6 +972,36 @@ def get_product_mould_definitions(last_sync_time=None):
 		)
 
 	return defs
+
+
+def get_spp_material_receipts(last_sync_time=None):
+	"""SPP Material Receipt records with child items for Console mirror."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+
+	receipts = frappe.get_all(
+		"SPP Material Receipt",
+		filters=filters,
+		fields=[
+			"name", "stock_entry", "stock_entry_type",
+			"receipt_date", "company", "remarks", "modified",
+		],
+		limit_page_length=0,
+	)
+	for r in receipts:
+		r["items"] = frappe.get_all(
+			"SPP Material Receipt Item",
+			filters={"parent": r.name},
+			fields=[
+				"item_code", "item_name", "batch_no",
+				"mix_barcode", "spp_batch_no",
+				"product_mould_definition", "one_no_qty_equal_kgs",
+				"qty", "uom", "warehouse", "idx",
+			],
+			order_by="idx",
+		)
+	return receipts
 
 
 def get_work_plan_item_targets(last_sync_time=None):
