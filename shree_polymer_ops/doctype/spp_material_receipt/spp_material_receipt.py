@@ -24,10 +24,18 @@ class SPPMaterialReceipt(Document):
 
         The Console Stock Cache resolves spp_batch_no/mix_barcode per batch from
         the latest submitted `Stock Entry Detail` row that carries those custom
-        fields (sync_api.get_stock_balances fallback). A native Material Receipt
-        leaves them blank, so the cache shows NULL and downstream processes can't
-        trace the stock. Stamping the SE Detail rows here makes the existing stock
-        sync pick the values up — no change to the sync path needed.
+        fields (sync_api.get_stock_balances fallback, and the same fallback in
+        the realtime delta + process impacted-balance paths). A native Material
+        Receipt leaves them blank, so the cache shows NULL and downstream
+        processes can't trace the stock. Stamping the SE Detail rows here makes
+        every sync path pick the values up — no change to the sync path needed.
+
+        Stamping a custom field does not move stock (no new SLE), so neither the
+        SLE after_insert delta nor a process submission re-fires on its own. We
+        therefore re-emit the stock sync event for each impacted batch ourselves
+        — exactly as log_stock_sync_event_on_cancel does for the cancel case
+        (stock identity changes with no new SLE) — so Console's delta sync
+        refreshes the cache in real-time instead of waiting for a full snapshot.
 
         The matching Batch master is stamped too, but only when those custom
         fields exist on this site (they are probed, not assumed).
@@ -74,6 +82,21 @@ class SPPMaterialReceipt(Document):
                     frappe.db.set_value(
                         "Batch", row.batch_no, batch_updates, update_modified=False
                     )
+
+            # 3) Re-emit the stock sync event so the Console cache refreshes the
+            #    corrected identity in real-time (Console is batch-driven, so
+            #    rows without a batch are skipped by the event processor anyway).
+            if row.batch_no and row.warehouse:
+                frappe.enqueue(
+                    "shree_polymer_ops.sync_api.process_stock_sync_event",
+                    queue="short",
+                    item_code=row.item_code,
+                    warehouse=row.warehouse,
+                    batch_no=row.batch_no,
+                    mix_barcode=mix or None,
+                    spp_batch_number=spp or None,
+                    enqueue_after_commit=True,
+                )
 
 
 @frappe.whitelist()
