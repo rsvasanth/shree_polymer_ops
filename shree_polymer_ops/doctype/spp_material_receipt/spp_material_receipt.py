@@ -7,6 +7,9 @@ class SPPMaterialReceipt(Document):
     def validate(self):
         self._guard_stock_entry_type()
 
+    def on_update(self):
+        self._stamp_source_stock_entry()
+
     def _guard_stock_entry_type(self):
         if not self.stock_entry:
             return
@@ -15,6 +18,62 @@ class SPPMaterialReceipt(Document):
             frappe.throw(
                 f"Stock Entry {self.stock_entry} is a '{se_type}', not a Material Receipt."
             )
+
+    def _stamp_source_stock_entry(self):
+        """Write the captured SPP identity back onto the linked Material Receipt SE.
+
+        The Console Stock Cache resolves spp_batch_no/mix_barcode per batch from
+        the latest submitted `Stock Entry Detail` row that carries those custom
+        fields (sync_api.get_stock_balances fallback). A native Material Receipt
+        leaves them blank, so the cache shows NULL and downstream processes can't
+        trace the stock. Stamping the SE Detail rows here makes the existing stock
+        sync pick the values up — no change to the sync path needed.
+
+        The matching Batch master is stamped too, but only when those custom
+        fields exist on this site (they are probed, not assumed).
+        """
+        if not self.stock_entry:
+            return
+
+        batch_meta = frappe.get_meta("Batch")
+        batch_has_spp = batch_meta.has_field("spp_batch_no")
+        batch_has_barcode = batch_meta.has_field("barcode")
+
+        for row in self.items:
+            mix = (row.mix_barcode or "").strip()
+            spp = (row.spp_batch_no or "").strip()
+            if not mix and not spp:
+                continue
+
+            # 1) Stamp the source SE Detail rows (what the Stock Cache reads).
+            sed_filters = {"parent": self.stock_entry, "item_code": row.item_code}
+            if row.batch_no:
+                sed_filters["batch_no"] = row.batch_no
+            for sed_name in frappe.get_all(
+                "Stock Entry Detail", filters=sed_filters, pluck="name"
+            ):
+                updates = {}
+                if mix:
+                    updates["mix_barcode"] = mix
+                if spp:
+                    updates["spp_batch_number"] = spp
+                if updates:
+                    frappe.db.set_value(
+                        "Stock Entry Detail", sed_name, updates, update_modified=False
+                    )
+
+            # 2) Stamp the Batch master too, guarded — primary resolution source
+            #    when those custom fields are present on this site.
+            if row.batch_no:
+                batch_updates = {}
+                if spp and batch_has_spp:
+                    batch_updates["spp_batch_no"] = spp
+                if mix and batch_has_barcode:
+                    batch_updates["barcode"] = mix
+                if batch_updates:
+                    frappe.db.set_value(
+                        "Batch", row.batch_no, batch_updates, update_modified=False
+                    )
 
 
 @frappe.whitelist()
