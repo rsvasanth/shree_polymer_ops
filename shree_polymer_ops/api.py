@@ -18,6 +18,32 @@ from frappe.utils import flt, get_link_to_form, now_datetime, now
 
 
 @frappe.whitelist()
+def run_discovery(discovery_code, payload=None):
+	"""
+	Universal discovery entry point for MES Dashboards.
+	Routes to specific data discovery logic based on discovery_code.
+	"""
+	if not payload and frappe.request.json:
+		payload = frappe.request.json.get('payload')
+		
+	params = payload or {}
+	if isinstance(params, str):
+		params = json.loads(params)
+
+	handlers = {
+		"ASSET_INFO": get_asset_info,
+		"AVAILABLE_CLIPS": lambda p: get_available_sheeting_clips(),
+		"REJECTED_INSPS": lambda p: get_rejected_compound_inspections(),
+	}
+
+	handler = handlers.get(discovery_code)
+	if not handler:
+		frappe.throw(_("Unknown discovery code: {0}").format(discovery_code))
+
+	return handler(params)
+
+
+@frappe.whitelist()
 def process_transaction(payload=None):
 	"""
 	Main entry point for the Generic Transaction Engine.
@@ -38,26 +64,14 @@ def process_transaction(payload=None):
 	if isinstance(payload, str):
 		payload = json.loads(payload)
 
-	# ── Process-specific routing ───────────────────────────────────────────────
-	# Some processes have dedicated handlers with business logic the generic
-	# TransactionEngine cannot replicate (e.g. batch auto-creation, SABB handling,
-	# asset retirement).  Route them BEFORE building the engine so they use the
-	# proven, fully-featured implementation.
-	#
-	# run_legacy_sync=False: the Console architecture calls Legacy Bridge
-	# independently via execute_submission_step.  The dedicated handler must not
-	# make a second Legacy call, or Legacy will receive a duplicate transaction.
+	# Standard generic routing
+	# The TransactionEngine now handles all specialized logic (CBT, BCR)
+	# natively via sequence templates and engine-level action extensions.
 	context = payload.get("context", payload)
 	process_code = (
 		context.get("metadata", {}).get("process_code")
 		or payload.get("metadata", {}).get("process_code")
 	)
-
-	if process_code == "CUT_BIT_TRANSFER":
-		return submit_cut_bit_transfer(context, run_legacy_sync=False)
-	elif process_code == "BULK_CLIP_RELEASE":
-		clips = context.get("release_data", {}).get("clips") or []
-		return bulk_release_clips(barcodes=clips)
 
 	try:
 		engine = TransactionEngine(payload)
@@ -87,6 +101,145 @@ def process_transaction(payload=None):
 		}
 
 
+@frappe.whitelist()
+def get_transaction_status(idempotency_key=None, reference_id=None):
+	"""Report the authoritative status of a transaction by its idempotency key.
+
+	Console calls this to reconcile when a process_transaction response is lost
+	in transit (e.g. a stripped body surfacing as 'Payload is required', or a
+	timeout). The transaction may have committed on Ops even though Console
+	never saw the reply; this endpoint is the source of truth.
+
+	Returns the most recent MES Transaction Log for the key:
+		{
+		  "found": bool,
+		  "status": "Success" | "Failed" | "In Progress" | None,
+		  "log_name": str | None,
+		  "idempotency_key": str,
+		  "process_name": str | None,
+		  "step_results": dict,
+		  "error_message": str | None,
+		}
+	"""
+	key = idempotency_key or reference_id
+	if not key:
+		return {"found": False, "status": None, "idempotency_key": None}
+
+	logs = frappe.get_all(
+		"MES Transaction Log",
+		filters={"idempotency_key": key},
+		fields=["name", "status", "process_name", "step_results", "error_message"],
+		# Prefer a terminal Success over an older In Progress / Failed.
+		order_by="field(status, 'Success', 'In Progress', 'Failed') asc, creation desc",
+		limit=1,
+	)
+	if not logs:
+		return {"found": False, "status": None, "idempotency_key": key}
+
+	log = logs[0]
+	try:
+		step_results = json.loads(log.step_results) if log.step_results else {}
+	except (ValueError, TypeError):
+		step_results = {}
+
+	return {
+		"found": True,
+		"status": log.status,
+		"log_name": log.name,
+		"idempotency_key": key,
+		"process_name": log.process_name,
+		"step_results": step_results,
+		"error_message": log.error_message,
+	}
+
+
+@frappe.whitelist()
+def validate_final_visual_sublot(lot_no):
+	"""Validate a submitted Smart Screen Sub Lot Entry for Final Visual Inspection."""
+	if not lot_no:
+		return {"status": "Failed", "message": "Sub-lot number is required"}
+
+	if not frappe.db.exists("DocType", "Sub Lot Entry"):
+		return {"status": "Failed", "message": "Sub Lot Entry DocType is not available on this site"}
+
+	filters = {
+		"docstatus": 1,
+	}
+	or_filters = [
+		["Sub Lot Entry", "sublot_number", "=", lot_no],
+		["Sub Lot Entry", "sublot_batch", "=", lot_no],
+		["Sub Lot Entry", "barcode", "=", lot_no],
+	]
+	entries = frappe.get_all(
+		"Sub Lot Entry",
+		filters=filters,
+		or_filters=or_filters,
+		fields=[
+			"name",
+			"item_code",
+			"sublot_number",
+			"sublot_batch",
+			"batch",
+			"sublot_qty",
+			"final_sublot_qty",
+			"uom",
+			"warehouse",
+			"source_warehouse",
+			"target_warehouse",
+			"stockentry_ref",
+			"source_document",
+			"source_document_name",
+		],
+		order_by="creation desc",
+		limit=1,
+	)
+
+	if not entries:
+		return {
+			"status": "Failed",
+			"message": f"No submitted Sub Lot Entry found for {lot_no}",
+		}
+
+	entry = entries[0]
+	process = None
+	if entry.get("source_document") == "Sub Lot Process" and entry.get("source_document_name"):
+		process = frappe.db.get_value(
+			"Sub Lot Process",
+			entry.source_document_name,
+			["name", "work_order", "warehouse", "barcode", "spp_batch_number", "sublot_qty"],
+			as_dict=True,
+		)
+
+	if not process and frappe.db.exists("DocType", "Sub Lot Process"):
+		process = frappe.db.get_value(
+			"Sub Lot Process",
+			{
+				"docstatus": ["in", [0, 1]],
+				"barcode": entry.get("sublot_batch") or entry.get("sublot_number"),
+			},
+			["name", "work_order", "warehouse", "barcode", "spp_batch_number", "sublot_qty"],
+			as_dict=True,
+		)
+
+	qty = flt(entry.get("final_sublot_qty") or entry.get("sublot_qty"))
+	return {
+		"status": "Success",
+		"sublot": {
+			"name": entry.name,
+			"item_code": entry.item_code,
+			"sublot_number": entry.sublot_number,
+			"sublot_batch": entry.sublot_batch,
+			"batch": entry.batch,
+			"available_qty": qty,
+			"uom": entry.uom,
+			"warehouse": entry.warehouse or entry.target_warehouse or entry.source_warehouse,
+			"stockentry_ref": entry.stockentry_ref,
+			"sub_lot_process": process.get("name") if process else entry.get("source_document_name"),
+			"work_order": process.get("work_order") if process else None,
+		},
+	}
+
+
 class TransactionEngine:
 	"""
 	Orchestrates atomic execution of multi-step ERP transactions.
@@ -112,6 +265,10 @@ class TransactionEngine:
 		self.process_name = self.metadata.get('process_name', 'Unknown Process')
 		self.reference_doctype = self.metadata.get('reference_doctype')
 		self.reference_name = self.reference_id or self.metadata.get('reference_name')
+		# Stable idempotency key — the Console reference_id, ALWAYS. Unlike
+		# reference_name (a Dynamic Link, gated on doctype existence and later
+		# clobbered), this is the durable dedup/reconcile key.
+		self.idempotency_key = self.reference_id or self.metadata.get('reference_name')
 		
 		# Inject target_system identify for conditional actions
 		self.context['target_system'] = "Ops"
@@ -252,13 +409,33 @@ class TransactionEngine:
 		finally:
 			self._restore_user()
 
-	def _save_with_retry(self, doc, action="save", max_retries=3):
+	def _save_with_retry(self, doc, action="save", max_retries=3, ref_id=None, params=None):
 		"""Save or insert a document with retries for TimestampMismatchError."""
 		import time
 		for i in range(max_retries):
 			try:
+				if ref_id:
+					doc.referenceid = ref_id
+				
 				if action == "insert":
+					# RESILIENCE: Handle v15 SABB clearing when legacy batch fields are used
+					# (e.g. for Sheeting/CBT which bypasses auto-selection)
+					use_legacy_batches = params and any(it.get("use_serial_batch_fields") for it in params.get("items", []))
+					
 					doc.insert(ignore_permissions=True)
+					
+					if use_legacy_batches:
+						needs_reload = False
+						for item in doc.items:
+							if item.get("serial_and_batch_bundle"):
+								frappe.db.set_value(item.doctype, item.name, {
+									"serial_and_batch_bundle": None,
+									"batch_no": item.batch_no,
+									"use_serial_batch_fields": 1
+								}, update_modified=False)
+								needs_reload = True
+						if needs_reload:
+							doc.reload()
 				elif action == "submit":
 					doc.submit()
 				else:
@@ -342,20 +519,30 @@ class TransactionEngine:
 
 	def _check_existing_transaction(self):
 		"""
-		Check for existing transaction with same reference name and status.
-		
-		This prevents duplicate processing if the same request is sent multiple times.
-		
+		Check for an existing transaction with the same idempotency key.
+
+		Idempotency is keyed on the Console reference_id (idempotency_key), NOT
+		on reference_name — reference_name is a Dynamic Link that (a) is only set
+		when the Console reference_doctype exists on Ops (false for every
+		Console-centric process such as MOULDING_PRODUCTION_ENTRY) and (b) gets
+		reassigned to the last document created in the sequence. Both make it
+		useless as a dedup key. idempotency_key is always the stable reference_id.
+
+		This is what makes a retry of a transaction that already committed (but
+		whose response was lost in transit) return the prior success instead of
+		re-executing and corrupting stock.
+
 		Returns:
 			dict/None: Existing log entry if found.
 		"""
-		if not self.reference_name:
+		key = self.idempotency_key
+		if not key:
 			return None
-			
+
 		logs = frappe.get_all(
 			"MES Transaction Log",
 			filters={
-				"reference_name": self.reference_name,
+				"idempotency_key": key,
 				"status": ["in", ["Success", "In Progress"]]
 			},
 			fields=["name", "status", "step_results"],
@@ -377,13 +564,26 @@ class TransactionEngine:
 		log_data = {
 			"doctype": "MES Transaction Log",
 			"process_name": self.process_name,
+			# Always persist the idempotency key — independent of whether the
+			# reference_doctype exists on Ops. This is the dedup/reconcile anchor.
+			"idempotency_key": self.idempotency_key,
 			"status": "In Progress",
 			"payload": json.dumps(self.payload, indent=2),
 			"retry_count": 0
 		}
 		
-		# Set dynamic link reference if provided
-		if self.reference_doctype and self.reference_name:
+		# Set dynamic-link reference fields only when the resolved doctype
+		# actually exists on this site. Console-only doctypes (e.g.
+		# "Console Blanking DC Entry") arrive in metadata.reference_doctype
+		# but don't exist on Ops; setting them would let `_validate_links`
+		# throw "Reference DocType must be set first" because the resolved
+		# Link field is cleared mid-validation while reference_name is
+		# still set on the Dynamic Link pair.
+		if (
+			self.reference_doctype
+			and self.reference_name
+			and frappe.db.exists("DocType", self.reference_doctype)
+		):
 			log_data["reference_doctype"] = self.reference_doctype
 			log_data["reference_name"] = self.reference_name
 			
@@ -547,7 +747,9 @@ class TransactionEngine:
 			"make_mapped_doc": self._make_mapped_doc,
 			"get_doc": self._get_doc,
 			"call_method": self._call_method,
+			"call_function": self._call_function,
 			"set_value": self._set_value,
+			"retire_mappings": self._retire_mappings,
 		}
 		
 		handler = handlers.get(action)
@@ -556,16 +758,67 @@ class TransactionEngine:
 			
 		return handler(params)
 
+	def _call_function(self, params: Dict[str, Any]) -> Dict[str, Any]:
+		"""Call an allow-listed whitelisted function from a transaction step.
+
+		This is intentionally narrower than arbitrary dotted-method execution.
+		Console uses it for Smart Screen workflows where the business logic lives
+		in a domain API instead of a DocType method.
+		"""
+		allowed_methods = {
+			"smart_screens.smart_screens.api.quality_inspection.complete_final_visual_inspection_workflow",
+			"shree_polymer_ops.finishing.pdir_manufacture",
+		}
+		method = params.get("method") or params.get("dotted_method") or params.get("doctype")
+		if method not in allowed_methods:
+			frappe.throw(_("Function method not allowed in transaction engine: {0}").format(method))
+
+		args = params.get("args") or {
+			key: value for key, value in params.items()
+			if key not in {"doctype", "method", "dotted_method"}
+		}
+		if isinstance(args, str):
+			args = json.loads(args)
+		if not isinstance(args, dict):
+			frappe.throw(_("call_function args must be a JSON object"))
+
+		fn = frappe.get_attr(method)
+		result = fn(**args)
+		if isinstance(result, dict):
+			return result
+		return {"status": "success", "result": result}
+
 	def _create_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
-		"""
-		Create a new ERPNext document.
+		"""Create a new document with idempotency check."""
+		doctype = params.get('doctype')
 		
-		Special Params:
-		- __submit (bool): If True, submit the doc after creation.
-		- __set_missing_values (bool): If True, call doc.set_missing_values().
-		- __run_methods (list): List of methods to run before/after insert.
-		- __attachments (list): List of file URLs to attach to the document.
-		"""
+		# IDEMPOTENCY: Check if this record was already created via reference
+		# This prevents double-submission errors on sync retries
+		reference_id = params.get('referenceid') or params.get('reference_id')
+		remote_docname = params.get('remote_docname')
+		
+		existing_name = None
+		if reference_id:
+			filters = {"referenceid": reference_id}
+			if doctype == "Work Order" and params.get("production_item"):
+				filters["production_item"] = params.get("production_item")
+			existing_name = frappe.db.get_value(doctype, filters, "name")
+		elif remote_docname:
+			# For Work Orders, check by production_item + remote_docname
+			filters = {"remote_docname": remote_docname}
+			if params.get("production_item"):
+				filters["production_item"] = params.get("production_item")
+			existing_name = frappe.db.get_value(doctype, filters, "name")
+
+		if existing_name:
+			doc = frappe.get_doc(doctype, existing_name)
+			# If it exists, check if we need to submit it or just return it
+			submit_it = params.get('__submit') or params.get('docstatus') == 1
+			if submit_it and doc.docstatus == 0:
+				self._clear_legacy_stock_fields(doc)
+				self._save_with_retry(doc, action="submit")
+			return doc.as_dict()
+
 		submit = params.pop('__submit', False)
 		attachments = params.pop('__attachments', [])
 		docstatus_in_params = params.pop('docstatus', 0)
@@ -579,11 +832,28 @@ class TransactionEngine:
 		# wipe any batch_no that doesn't match an existing Batch primary key.
 		if params.get('doctype') == 'Stock Entry':
 			self._resolve_batch_identifiers(params)
+			self._mark_stock_entry_outward_rows_for_legacy_fields(params)
 		
 		doc = frappe.get_doc(params)
+		if doc.doctype == "Stock Entry":
+			self._mark_stock_entry_outward_rows_for_legacy_fields(doc)
+
+		if doc.doctype == "Asset Movement":
+			self._prepare_asset_movement_reference(doc, params)
+			self._normalise_asset_movement_locations(doc)
+			if not doc.get("assets"):
+				return {
+					"doctype": "Asset Movement",
+					"status": "Skipped",
+					"message": "No asset movement required; assets are already in the target location",
+				}
 		
 		# Compatibility: v15 requires docstatus 0 for initial insert
 		doc.docstatus = 0
+		
+		if doc.doctype == "Work Order":
+			if hasattr(doc, "set_work_order_operations"):
+				doc.set_work_order_operations()
 		
 		# RESILIENCE: Fix field mapping for Work Order referenceid
 		if doc.doctype == "Work Order":
@@ -612,9 +882,8 @@ class TransactionEngine:
 		for d in doc.get_all_children():
 			d.docstatus = 0
 
-		# RESILIENCE: Quality Inspection — auto-enrich from context, following legacy pattern
-		# Reference: shree_polymer_custom_app/doctype/compound_inspection/compound_inspection.py
-		# create_quality_inspection_entry() shows the required field structure.
+		# RESILIENCE: Quality Inspection — auto-enrich from context.
+		# Required field structure: inspected_by, reference_type, reference_name, item_code, sample_size.
 		if doc.doctype == "Quality Inspection":
 			qi_data = self.context.get("quality_inspection_data") or {}
 			ci_data = self.context.get("compound_inspection_data") or {}
@@ -737,10 +1006,8 @@ class TransactionEngine:
 				if row.get("reading_value") is not None:
 					row.reading_value = str(row.reading_value)
 
-		# Specialized logic for Stock Entry (Batch mapping, etc.)
+		# Specialized Log for Stock Entry structure before save
 		if doc.doctype == "Stock Entry":
-			self._process_stock_entry_pre_save(doc)
-			# Specialized Log for Stock Entry structure before save
 			frappe.log_error(
 				title="TransactionEngine Stock Entry Data",
 				message=frappe.as_json({
@@ -748,10 +1015,6 @@ class TransactionEngine:
 					"items": [d.as_dict() for d in doc.items]
 				})
 			)
-		
-		# SHEETING: Pre-submission for Sheeting Stock Entry
-		if doc.doctype == "Stock Entry" and doc.get("is_sheeting"):
-			self._handle_sheeting_pre_save(doc)
 
 		if set_missing:
 			if doc.doctype == "Stock Entry":
@@ -760,7 +1023,7 @@ class TransactionEngine:
 			
 		# ERPNext v15 SABB Cleanup
 		self._clear_legacy_stock_fields(doc)
-		self._save_with_retry(doc, action="insert")
+		self._save_with_retry(doc, action="insert", params=params)
 		
 		# Handle Attachments
 		if attachments:
@@ -787,9 +1050,7 @@ class TransactionEngine:
 			# Re-track after submit to catch any batch numbers generated during submission
 			self._track_impacted_keys(doc)
 			
-			# SHEETING: Post-submission for Sheeting Stock Entry
-			if doc.doctype == "Stock Entry" and doc.get("is_sheeting"):
-				self._handle_sheeting_post_submit(doc)
+
 			
 		return doc.as_dict()
 
@@ -940,9 +1201,11 @@ class TransactionEngine:
 							for b in b_batches:
 								if b: batches.add(b)
 				
-				# If still no batch, add None to represent the "No Batch"/Sum balance
+				# If still no batch, add None to represent the "No Batch"/Sum balance only for unbatched items
 				if not batches:
-					batches.add(None)
+					has_batch_no = frappe.db.get_value("Item", item_code, "has_batch_no")
+					if not has_batch_no:
+						batches.add(None)
 				
 				# Gather all possible warehouse fields from both child row and parent doc
 				warehouses = set()
@@ -960,158 +1223,7 @@ class TransactionEngine:
 						if item_code and wh:
 							self.impacted_keys.add((item_code, wh, batch))
 
-	def _process_stock_entry_pre_save(self, doc):
-		"""
-		Apply project-specific batch mapping and identification for Stock Entry.
-		
-		For Consumed items (RM):
-		- If the provided batch_no is invalid for the item, tries to resolve the 
-		  correct ERPNext batch name using the mix_barcode or spp_batch_number.
-		- This is critical for Master Batches which obtain a new unique batch 
-		  name during their own production that differs from their mix barcode.
-		
-		For Produced items (FG):
-		- If item_group is Compound, generate a unique mix_barcode
-		- This barcode is used for Compound Inspection scanning
-		"""
-		try:
-			for item in doc.items:
-				# Identify if produced or consumed
-				is_produced = bool(item.get("t_warehouse") and not item.get("s_warehouse"))
-				is_consumed = bool(item.get("s_warehouse")) # True for both 'Material Issue' and 'Material Transfer'
-				
-				if is_produced:
-					# Produced items: Check if we need to generate mix_barcode for Compounds
-					item_group = frappe.db.get_value("Item", item.item_code, "item_group")
-					
-					if item_group == "Compound":
-						if item.get("mix_barcode"):
-							# Console-provided barcode — use it directly (no auto-generation)
-							item.spp_batch_number = item.mix_barcode
-						else:
-							# Fallback: Ops generates the barcode
-							generated_barcode = self._generate_mix_barcode(item.item_code)
-							item.mix_barcode = generated_barcode
-							item.spp_batch_number = generated_barcode
-							frappe.publish_realtime(
-								event="mix_barcode_generated",
-								message={"item": item.item_code, "barcode": generated_barcode},
-								after_commit=True
-							)
 
-					# Produced items MUST have self-generated batches in step 3. 
-					# We clear them to avoid v15 SABB conflicts.
-					item.batch_no = None
-					item.use_serial_batch_fields = 0
-				
-				if is_consumed:
-					# RM items: Validate and resolve batch
-					barcode = item.get("mix_barcode") or item.get("spp_batch_number")
-					current_batch = item.get("batch_no")
-					
-					# 1. If batch_no is missing or invalid for this item_code, resolve it
-					if not self._is_valid_batch(item.item_code, current_batch):
-						resolved = self._resolve_batch_from_barcode(item.item_code, barcode)
-						if resolved:
-							item.batch_no = resolved
-						elif self._is_valid_batch(item.item_code, barcode):
-							item.batch_no = barcode
-						else:
-							# No valid batch identifier found. 
-							# We clear it to let ERPNext fail with a clear msg if mandatory,
-							# or try to pick one automatically during set_missing_values.
-							item.batch_no = None
-							
-					if item.get("batch_no"):
-						item.use_serial_batch_fields = 1
-		except Exception as e:
-			frappe.log_error(title="TransactionEngine Stock Entry Pre-Save Error", message=str(e))
-
-	def _handle_sheeting_pre_save(self, doc):
-		"""
-		Specialized logic for Sheeting transactions.
-		1. Validates selected clips are released.
-		2. Identifies the primary source batch (ignoring cut bits).
-		3. Generates the next batch serial suffix (e.g., -1, -2).
-		4. Aggregates quantity from all consumed items.
-		"""
-		# 1. Validate Clips
-		clips = doc.get("sheeting_clip")
-		if not clips:
-			frappe.throw(_("At least one Sheeting Clip is required for the Sheeting Process."))
-		
-		for clip in clips:
-			occupied = frappe.db.get_value("Item Clip Mapping", 
-				{"sheeting_clip": clip.sheeting_clip, "is_retired": 0}, "name")
-			if occupied:
-				frappe.throw(_("Sheeting Clip {0} is currently occupied by another batch.").format(clip.sheeting_clip))
-
-		# 2. Identify Source Batch and Total Consumption
-		# Cut bit items are identified by warehouse name or CB_ spp_batch_number prefix.
-		# No SPP Settings dependency — warehouse name is the stable identifier.
-		CUTBIT_WH = "Cutbit - SPP"
-
-		source_batch = None
-		source_item = None
-		total_consumed_qty = 0
-
-		for item in doc.items:
-			s_wh = item.get("s_warehouse")
-			t_wh = item.get("t_warehouse")
-
-			# Case A: Consumed Item (Source)
-			if s_wh and not t_wh:
-				total_consumed_qty += flt(item.qty)
-
-				# Identify PRIMARY batch — skip cut bit items (from Cutbit WH or CB_ barcode)
-				is_cut_bit = (s_wh == CUTBIT_WH) or \
-					(item.get("spp_batch_number") or "").upper().startswith("CB_")
-				if not is_cut_bit and not source_batch:
-					actual_source_batch = item.get("batch_no")
-					source_batch = item.get("spp_batch_number") or actual_source_batch
-					source_item = item.get("item_code")
-					
-					# BATCH NAMING FIX: Resolve ERPNext internal batch to Mix Barcode if needed
-					if source_batch and source_batch.startswith("C_") and "/" in source_batch:
-						barcode_ref = frappe.db.get_value("Stock Entry Detail", {"batch_no": source_batch}, "mix_barcode")
-						if barcode_ref:
-							source_batch = barcode_ref
-					
-					if source_batch and source_item:
-						self._ensure_batch_exists(source_item, source_batch)
-		
-		if not source_batch:
-			# Diagnostic logging
-			items_state = [{"idx": it.idx, "item": it.item_code, "s_wh": it.s_warehouse, "t_wh": it.t_warehouse} for it in doc.items]
-			frappe.log_error(title="Sheeting Source Identification Failure", message=frappe.as_json({"items": items_state}))
-			frappe.throw(_("No primary source compound batch found in the stock entry items."))
-
-		# 3. Generate Suffix and Target Batch ID
-		suffix = self._generate_sheeting_serial(source_item, source_batch, clips)
-		target_batch_id = f"{source_batch}-{suffix}"
-
-		# 4. Assign to Produced Item
-		produced_item_found = False
-		for item in doc.items:
-			if item.t_warehouse and not item.s_warehouse:
-				item.spp_batch_number = target_batch_id
-				item.qty = total_consumed_qty
-				item.transfer_qty = total_consumed_qty
-				# LEGACY ALIGNMENT: mix_barcode must be [ItemCode]_[MixID]
-				item.mix_barcode = f"{item.item_code}_{source_batch}"
-				
-				# Ensure Batch record exists in ERPNext for validation
-				if not frappe.db.exists("Batch", {"batch_id": item.spp_batch_number, "item": item.item_code}):
-					batch = frappe.get_doc({
-						"doctype": "Batch",
-						"batch_id": item.spp_batch_number,
-						"item": item.item_code
-					})
-					batch.insert(ignore_permissions=True)
-				produced_item_found = True
-		
-		if not produced_item_found:
-			frappe.throw(_("No produced item row found in the sheeting stock entry."))
 
 
 	def _create_bulk_clip_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1121,110 +1233,7 @@ class TransactionEngine:
 		"""
 		return {"status": "Success", "message": "Mappings skipped on Ops (native Console write active)"}
 
-	def _handle_sheeting_post_submit(self, doc):
-		"""
-		DEPRECATED (BCR-1): mappings now written directly on Console site.
-		"""
-		pass
 
-	def _generate_sheeting_serial(self, item_code, batch_no, clips=None):
-		"""
-		Helper to fetch and increment the serial suffix for a batch.
-		Returns the integer serial number (1, 2, ...).
-		"""
-		# Get latest serial
-		current_serial = frappe.db.sql("""
-			SELECT MAX(serial_no) 
-			FROM `tabWarming Batch Serial No` 
-			WHERE spp_batch_number = %s
-		""", (batch_no,))[0][0] or 0
-		
-		new_serial = current_serial + 1
-		
-		# Create/Update Serial record
-		serial_doc = frappe.get_doc({
-			"doctype": "Warming Batch Serial No",
-			"posting_date": frappe.utils.nowdate(),
-			"compound": item_code,
-			"spp_batch_number": batch_no,
-			"serial_no": new_serial
-		})
-		
-		if clips:
-			for clip in clips:
-				serial_doc.append("sheeting_clips", {
-					"sheeting_clip": clip.sheeting_clip
-				})
-		
-		serial_doc.insert(ignore_permissions=True)
-		
-		return new_serial
-
-	def _is_valid_batch(self, item_code: str, batch_no: str) -> bool:
-		"""Check if a batch exists and belongs to the specified item."""
-		if not batch_no:
-			return False
-		return frappe.db.exists("Batch", {"name": batch_no, "item": item_code})
-
-	def _resolve_batch_from_barcode(self, item_code: str, barcode: str) -> str:
-		"""
-		Find the latest ERPNext batch name for an item based on its custom barcode.
-		Searches previous successful 'Manufacture' Stock Entries.
-		"""
-		if not barcode:
-			return None
-			
-		return frappe.db.get_value(
-			"Stock Entry Detail",
-			{
-				"item_code": item_code,
-				"mix_barcode": barcode,
-				"is_finished_item": 1,
-				"docstatus": 1
-			},
-			"batch_no",
-			order_by="creation desc"
-		)
-
-	def _generate_mix_barcode(self, item_code: str) -> str:
-		"""
-		Generate a unique mix barcode for compound items.
-		Format: C_YYMMDDXXX (e.g., C_260225001)
-		Or legacy format: C_YYMMDXNNN (e.g., C_26B17X14)
-		
-		This is used when a compound is produced - the generated barcode
-		becomes the identifier for the next Compound Inspection step.
-		"""
-		from datetime import datetime
-		from frappe.utils import cint
-		
-		today = datetime.now()
-		year_short = today.strftime("%y")  # 26
-		month_letter = chr(ord('A') + today.month - 1)  # A=Jan, B=Feb...
-		day = today.strftime("%d")  # 25
-		
-		# Get sequence number for today
-		seq_key = f"mix_barcode_{today.strftime('%Y%m%d')}"
-		seq = frappe.cache().get_value(seq_key) or 0
-		seq += 1
-		frappe.cache().set_value(seq_key, seq)
-		
-		# Generate两种格式
-		# Format 1: C_YYMMDDNNN (new)
-		new_format = f"C_{year_short}{today.strftime('%m%d')}{seq:03d}"
-		
-		# Format 2: C_YYMMDXNNN (legacy compatible)  
-		# Month: A=Jan, B=Feb... so 1=A, 2=B...
-		legacy_format = f"C_{year_short}{month_letter}{day}X{seq:03d}"
-		
-		# Check if item is Compound type
-		item_group = frappe.db.get_value("Item", item_code, "item_group")
-		
-		if item_group == "Compound":
-			# Return legacy format for Compounds (to match legacy inspection scanning)
-			return legacy_format
-		
-		return new_format
 
 	def _fix_missing_stock_entry_fields(self, doc):
 		"""
@@ -1244,6 +1253,50 @@ class TransactionEngine:
 					item.stock_uom = item.stock_uom or val
 			if not item.conversion_factor:
 				item.conversion_factor = 1.0
+
+	def _prepare_asset_movement_reference(self, doc, params):
+		"""Set Asset Movement dynamic-link fields before ERPNext validation runs."""
+		reference_doctype = (
+			doc.get("reference_doctype")
+			or params.get("reference_doctype")
+			or self.metadata.get("reference_doctype")
+		)
+		reference_name = (
+			doc.get("reference_name")
+			or params.get("reference_name")
+			or self.metadata.get("reference_name")
+			or self.reference_id
+			or self.context.get("reference_id")
+			or self.context.get("metadata", {}).get("reference_id")
+		)
+
+		# If the resolved reference_doctype doesn't exist on this site (e.g. Console-only doctype on Ops),
+		# completely clear both reference_doctype and reference_name to skip dynamic link validation.
+		if reference_doctype and not frappe.db.exists("DocType", reference_doctype):
+			reference_doctype = None
+			reference_name = None
+
+		# A dynamic link requires BOTH fields or NEITHER. When we have a reference
+		# name (e.g. the Console reference_id) but no valid reference doctype,
+		# ERPNext raises "Reference Document Type must be set first" — so drop the
+		# orphan name rather than leak a half-set dynamic link.
+		if not reference_doctype:
+			reference_name = None
+
+		doc.reference_doctype = reference_doctype
+		doc.reference_name = reference_name
+
+	def _normalise_asset_movement_locations(self, doc):
+		"""Use each Asset's current location so mixed-location bin moves do not fail."""
+		kept_rows = []
+		for row in doc.get("assets") or []:
+			current_location = frappe.db.get_value("Asset", row.asset, "location") if row.asset else None
+			if current_location:
+				row.source_location = current_location
+			if row.source_location and row.target_location and row.source_location == row.target_location:
+				continue
+			kept_rows.append(row)
+		doc.set("assets", kept_rows)
 
 	def _clear_legacy_stock_fields(self, doc):
 		"""Helper to clear batch_no/serial_no if SABB is already linked.
@@ -1275,9 +1328,21 @@ class TransactionEngine:
 					if sabb_exists:
 						needs_clear = True
 
-				# 3. Produced items must never carry a pre-assigned batch_no
+				# 3. Produced items get a fresh auto-created batch — EXCEPT when the
+				#    Console payload deliberately targets an existing accumulation
+				#    batch (Cut Bit's canonical Cutbit_<item>). Console owns that
+				#    decision; Ops must honor the explicit batch_no via the legacy
+				#    field path instead of letting ERPNext mint a new dated batch.
+				#    Sheeting/MBE produced rows carry no batch_no, so they still clear.
 				if item.get("t_warehouse") and not item.get("s_warehouse"):
-					needs_clear = True
+					deliberate_batch = (
+						item.get("batch_no")
+						and item.get("use_serial_batch_fields")
+						and not item.get("serial_and_batch_bundle")
+						and frappe.db.exists("Batch", item.get("batch_no"))
+					)
+					if not deliberate_batch:
+						needs_clear = True
 
 				if needs_clear:
 					item.batch_no = None
@@ -1306,7 +1371,15 @@ class TransactionEngine:
 	def _update_doc(self, params: Dict[str, Any]) -> Dict[str, Any]:
 		"""Update an existing document and optionally submit it."""
 		doc = frappe.get_doc(params.get('doctype'), params.get('name'))
-		
+
+		# Idempotent draft-submit: an inspection rejection SE is backfilled + submitted
+		# at MPE (legacy submit_inspection_stock_entries_from_moulding) and again
+		# re-checked at Lot inspection. If it is already submitted there is nothing to
+		# do — skip rather than error on "cannot edit a submitted document".
+		if params.get('__submit') and doc.docstatus == 1:
+			self._track_impacted_keys(doc)
+			return doc.as_dict()
+
 		attachments = params.pop('__attachments', [])
 		
 		# Filter out special parameters
@@ -1333,10 +1406,25 @@ class TransactionEngine:
 		return doc.as_dict()
 
 	def _set_value(self, params: Dict[str, Any]) -> Dict[str, Any]:
-		"""Set value directly in database for speed."""
-		doctype, name = params.get('doctype'), params.get('name')
+		"""Set value directly in database for speed. Supports filters or specific name."""
+		doctype = params.get('doctype')
+		name = params.get('name')
+		filters = params.get('filters')
+		
+		if not name and filters:
+			name = frappe.db.get_value(doctype, filters, "name")
+			
+		if not name:
+			frappe.throw(f"No {doctype} found matching {filters or name}")
+			
 		frappe.db.set_value(doctype, name, params.get('values', {}))
-		return frappe.get_doc(doctype, name).as_dict()
+		
+		# For Job Card, we also want to track impacted keys if needed
+		doc = frappe.get_doc(doctype, name)
+		if hasattr(self, '_track_impacted_keys'):
+			self._track_impacted_keys(doc)
+			
+		return doc.as_dict()
 
 
 
@@ -1562,6 +1650,10 @@ class TransactionEngine:
 			self._resolve_batch_identifiers(params)
 			
 		doc = frappe.get_doc(params)
+		if doctype == "Work Order":
+			if hasattr(doc, "set_work_order_operations"):
+				doc.set_work_order_operations()
+			
 		if self.is_dry_run:
 			return doc.as_dict()
 		doc.insert(ignore_permissions=True)
@@ -1622,12 +1714,88 @@ class TransactionEngine:
 				if real_batch_name:
 					item["batch_no"] = real_batch_name
 					item["spp_batch_number"] = batch_id
+					self._mark_outward_batch_row_for_legacy_fields(item)
 				else:
-					# No batch found — log but do NOT auto-create ghost batches
-					frappe.log_error(
-						title="Sheeting Batch Resolution Failed",
-						message=f"Could not resolve batch for item={item_code}, barcode={batch_id}"
-					)
+					# A produced row (t_warehouse, no s_warehouse) that carries an
+					# EXPLICIT batch_no names its own output batch — legacy names the
+					# moulding FG batch "T"+lot and the inspection rejection SE later
+					# consumes from it. Create it so the produce lands in that exact
+					# batch instead of an auto-dated one. Gated on batch_no (not the
+					# spp_batch_number barcode) so auto-batched produces (MBM) are
+					# untouched.
+					is_produced_row = item.get("t_warehouse") and not item.get("s_warehouse")
+					# No batch found — auto-create if it follows the Cutbit naming pattern
+					if batch_id and str(batch_id).startswith("Cutbit_"):
+						self._ensure_batch_exists(item_code, batch_id)
+						item["batch_no"] = batch_id
+						item["spp_batch_number"] = batch_id
+						self._mark_outward_batch_row_for_legacy_fields(item)
+					elif is_produced_row and item.get("batch_no"):
+						self._ensure_batch_exists(item_code, item["batch_no"])
+						item["spp_batch_number"] = item["batch_no"]
+						self._mark_outward_batch_row_for_legacy_fields(item)
+					else:
+						self._mark_outward_batch_row_for_legacy_fields(item)
+						# No batch found — log but do NOT auto-create ghost batches
+						frappe.log_error(
+							title="Sheeting Batch Resolution Failed",
+							message=f"Could not resolve batch for item={item_code}, barcode={batch_id}"
+						)
+
+	def _mark_stock_entry_outward_rows_for_legacy_fields(self, stock_entry):
+		"""Mark every explicit outward batch/serial row for ERPNext's old field path."""
+		items = stock_entry.get("items", []) if hasattr(stock_entry, "get") else []
+		for item in items:
+			self._mark_outward_batch_row_for_legacy_fields(item)
+
+	def _mark_outward_batch_row_for_legacy_fields(self, item):
+		"""Use ERPNext's old serial/batch-field path for specific outward stock.
+
+		Without this flag, ERPNext v15 auto-creates an outward Serial and Batch
+		Bundle during validation, then rejects the same row on submit because the
+		legacy batch_no is still present.
+		"""
+		if (
+			(item.get("batch_no") or item.get("serial_no"))
+			and item.get("s_warehouse")
+			and not item.get("serial_and_batch_bundle")
+			and not item.get("use_serial_batch_fields")
+		):
+			if hasattr(item, "__setitem__"):
+				item["use_serial_batch_fields"] = 1
+			else:
+				item.use_serial_batch_fields = 1
+
+	def _retire_mappings(self, params: Dict[str, Any]) -> Dict[str, Any]:
+		"""Bulk retire Item Clip/Bin mappings."""
+		barcodes = params.get("barcodes", [])
+		if not barcodes:
+			return {"status": "Skipped", "message": "No barcodes to retire"}
+			
+		impacted = []
+		for barcode in barcodes:
+			# 1. Try Sheeting Clip / Item Clip Mapping
+			m_name = frappe.db.get_value("Item Clip Mapping", {"sheeting_clip": barcode, "is_retired": 0}, "name")
+			if not m_name:
+				m_name = frappe.db.get_value("Item Clip Mapping", {"name": barcode, "is_retired": 0}, "name")
+				
+			if m_name:
+				frappe.db.set_value("Item Clip Mapping", m_name, "is_retired", 1)
+				self.impacted_clips.append(m_name)
+				impacted.append(m_name)
+				continue
+				
+			# 2. Try Item Bin Mapping
+			m_name = frappe.db.get_value("Item Bin Mapping", {"bin_code": barcode, "is_retired": 0}, "name")
+			if not m_name:
+				m_name = frappe.db.get_value("Item Bin Mapping", {"name": barcode, "is_retired": 0}, "name")
+				
+			if m_name:
+				frappe.db.set_value("Item Bin Mapping", m_name, "is_retired", 1)
+				self.impacted_bins.append(m_name)
+				impacted.append(m_name)
+
+		return {"status": "Success", "retired_count": len(impacted)}
 
 	def _call_method(self, params: Dict[str, Any]) -> Any:
 		"""Run a custom method on a document."""
@@ -1692,7 +1860,7 @@ def remove_spl_characters(string):
 	return char
 
 @frappe.whitelist()
-def get_available_sheeting_clips():
+def get_available_sheeting_clips(params=None):
 	"""
 	Returns a list of all Sheeting Clips with their current availability status.
 	A clip is 'Available' if it has no active (is_retired=0) Item Clip Mapping.
@@ -1727,80 +1895,94 @@ def get_available_sheeting_clips():
 		return {"status": "Failed", "message": str(e)}
 
 @frappe.whitelist()
-def validate_clip_for_release(barcode):
+def get_asset_info(params):
 	"""
-	Validates a clip barcode for release.
-	Returns current material mapping if occupied.
+	Universal discovery function for MES Assets (Clips or Bins).
+	Returns mapping data, stock levels, and batch info.
 	"""
+	barcode = params.get("barcode") if isinstance(params, dict) else params
+	
+	if not barcode:
+		return {"status": "Failed", "message": "No barcode provided"}
+		
 	try:
-		# 1. Resolve Clip Name from Barcode
-		clip_name = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
-		if not clip_name:
-			# Fallback to direct name lookup
-			if frappe.db.exists("Sheeting Clip", barcode):
-				clip_name = barcode
-			else:
-				return {"status": "Failed", "message": _("Invalid Clip Barcode: {0}").format(barcode)}
+		spp_settings = frappe.get_single("SPP Settings")
 		
-		# 2. Check for active mapping
-		mapping = frappe.get_all("Item Clip Mapping", 
-			filters={"sheeting_clip": clip_name, "is_retired": 0},
-			fields=["name", "compound", "spp_batch_number", "qty"],
-			limit=1
-		)
-		
+		# 1. Resolve Asset Identity
+		asset_type = "Clip"
+		asset_id = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
+		if not asset_id and frappe.db.exists("Sheeting Clip", barcode):
+			asset_id = barcode
+			
+		if not asset_id:
+			# Fallback to Blanking Bin
+			asset_id = frappe.db.get_value("Blanking Bin", {"barcode_text": barcode}, "name")
+			if not asset_id and frappe.db.exists("Blanking Bin", barcode):
+				asset_id = barcode
+			if asset_id:
+				asset_type = "Bin"
+
+		if not asset_id:
+			return {"status": "Failed", "message": _("Invalid Barcode: {0}").format(barcode)}
+
+		# 2. Resolve Active Mapping
+		mapping = None
+		if asset_type == "Clip":
+			mapping = frappe.db.get_all("Item Clip Mapping", 
+				filters={"sheeting_clip": asset_id, "is_retired": 0},
+				fields=["name", "compound as item_code", "spp_batch_number", "qty"],
+				limit=1
+			)
+		else:
+			mapping = frappe.db.get_all("Item Bin Mapping", 
+				filters={"blanking__bin": asset_id, "is_retired": 0},
+				fields=["name", "compound as item_code", "spp_batch_number", "qty"],
+				limit=1
+			)
+
 		if not mapping:
-			return {"status": "Failed", "message": _("Clip {0} is already available.").format(clip_name)}
+			return {
+				"status": "Available", 
+				"message": _("{0} {1} is empty/available.").format(asset_type, asset_id),
+				"asset_type": asset_type,
+				"asset_id": asset_id
+			}
+			
+		# Wrap in frappe._dict to guarantee attribute access regardless of
+		# whether get_all returned plain dict or _dict on this Frappe build.
+		mapping = frappe._dict(mapping[0])
+
+		# 3. Resolve Native Stock Data
+		source_warehouse = spp_settings.default_sheeting_warehouse or "Sheeting - SPP"
+		if asset_type == "Bin":
+			source_warehouse = spp_settings.unit_2_warehouse or "Unit-2 - SPP"
+
+		from shree_polymer_ops.sync_api import get_batch_for_barcode
+		batch_info = get_batch_for_barcode(mapping.spp_batch_number, mapping.item_code)
+		native_batch_no = batch_info.get("native_batch_no") if batch_info else None
 		
+		actual_qty = 0
+		if native_batch_no:
+			actual_qty = _get_sabb_qty(mapping.item_code, native_batch_no, source_warehouse)
+
 		return {
-			"status": "Success",
-			"clip_name": clip_name,
-			"material": mapping[0]
+			"status": "Occupied",
+			"asset_type": asset_type,
+			"asset_id": asset_id,
+			"mapping_name": mapping.name,
+			"item_code": mapping.item_code,
+			"item_name": frappe.db.get_value("Item", mapping.item_code, "item_name"),
+			"spp_batch_number": mapping.spp_batch_number,
+			"native_batch_no": native_batch_no,
+			"source_warehouse": source_warehouse,
+			"available_qty": flt(actual_qty),
+			"mapping_qty": flt(mapping.qty),
+			"uom": "Kg"
 		}
 	except Exception as e:
-		frappe.log_error(title="validate_clip_for_release error", message=frappe.get_traceback())
+		frappe.log_error(title="get_asset_info error", message=frappe.get_traceback())
 		return {"status": "Failed", "message": str(e)}
 
-@frappe.whitelist()
-def bulk_release_clips(barcodes=None):
-	"""
-	Retires multiple clip mappings at once.
-	barcodes: List of barcode strings or JSON string of list.
-	"""
-	if not barcodes:
-		frappe.throw(_("No barcodes provided"))
-	
-	if isinstance(barcodes, str):
-		barcodes = json.loads(barcodes)
-		
-	impacted_clips = []
-	try:
-		for barcode in barcodes:
-			# Get clip name
-			clip_name = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
-			if not clip_name and frappe.db.exists("Sheeting Clip", barcode):
-				clip_name = barcode
-				
-			if clip_name:
-				# Retire all active mappings for this clip
-				frappe.db.sql(""" 
-					UPDATE `tabItem Clip Mapping` 
-					SET is_retired = 1 
-					WHERE sheeting_clip = %s AND is_retired = 0 
-				""", (clip_name,))
-				impacted_clips.append(clip_name)
-		
-		
-		frappe.db.commit()
-		return {
-			"status": "Success",
-			"impacted_clips": impacted_clips,
-			"message": _("Successfully released {0} clips.").format(len(impacted_clips))
-		}
-	except Exception as e:
-		frappe.db.rollback()
-		frappe.log_error(title="bulk_release_clips error", message=frappe.get_traceback())
-		return {"status": "Failed", "message": str(e)}
 
 def _get_sabb_qty(item_code, batch_no, warehouse):
 	"""
@@ -1821,271 +2003,8 @@ def _get_sabb_qty(item_code, batch_no, warehouse):
 	""", (item_code, batch_no, warehouse))
 	return flt((result[0][0] if result else None) or 0)
 
-
 @frappe.whitelist()
-def validate_cut_bit_asset(barcode):
-	"""
-	Validates an asset barcode (Clip or Bin) for Cut Bit Transfer.
-	Ensures it is occupied and has corresponding stock in the appropriate warehouse.
-	"""
-	try:
-		spp_settings = frappe.get_single("SPP Settings")
-		
-		# 1. Resolve Asset Mapping (Prefer Clip, fallback to Bin)
-		asset_type = "Clip"
-		mapping = None
-		asset_id = None
-		
-		# Check Sheeting Clips
-		clip_name = frappe.db.get_value("Sheeting Clip", {"barcode_text": barcode}, "name")
-		if not clip_name and frappe.db.exists("Sheeting Clip", barcode):
-			clip_name = barcode
-			
-		if clip_name:
-			mapping = frappe.db.get_all("Item Clip Mapping", 
-				filters={"sheeting_clip": clip_name, "is_retired": 0},
-				fields=["name", "compound as item_code", "spp_batch_number", "qty"],
-				limit=1
-			)
-			if mapping:
-				asset_id = clip_name
-				mapping = mapping[0]
-		
-		# Fallback to Blanking Bins
-		if not mapping:
-			bin_name = frappe.db.get_value("Blanking Bin", {"barcode_text": barcode}, "name")
-			if not bin_name and frappe.db.exists("Blanking Bin", barcode):
-				bin_name = barcode
-				
-			if bin_name:
-				mapping = frappe.db.get_all("Item Bin Mapping", 
-					filters={"blanking__bin": bin_name, "is_retired": 0},
-					fields=["name", "compound as item_code", "spp_batch_number", "qty"],
-					limit=1
-				)
-				if mapping:
-					asset_type = "Bin"
-					asset_id = bin_name
-					mapping = mapping[0]
-
-		if not mapping:
-			return {"status": "Failed", "message": _("Barcode {0} is not occupied or invalid.").format(barcode)}
-			
-		# 2. Resolve Source Warehouse
-		source_warehouse = spp_settings.default_sheeting_warehouse or "Sheeting - SPP"
-		if asset_type == "Bin":
-			# For Blanking Bins, the source is usually the Blanking floor (Unit-2)
-			source_warehouse = spp_settings.unit_2_warehouse or "Unit-2 - SPP"
-
-		# 3. Check actual stock in Native ERPNext
-		from shree_polymer_ops.sync_api import get_batch_for_barcode
-		batch_info = get_batch_for_barcode(mapping.spp_batch_number, mapping.item_code)
-
-		if not batch_info or not batch_info.get("native_batch_no"):
-			return {"status": "Failed", "message": _("Could not find native ERPNext batch for {0}").format(mapping.spp_batch_number)}
-
-		# ERPNext v15 tracks batch qty in Serial and Batch Bundle, not SLE.batch_no
-		native_batch_no = batch_info["native_batch_no"]
-		actual_qty = _get_sabb_qty(mapping.item_code, native_batch_no, source_warehouse)
-		
-		return {
-			"status": "Success",
-			"asset_type": asset_type,
-			"asset_id": asset_id,
-			"mapping_name": mapping.name,
-			"item_code": mapping.item_code,
-			"item_name": frappe.db.get_value("Item", mapping.item_code, "item_name"),
-			"spp_batch_number": mapping.spp_batch_number,
-			"native_batch_no": native_batch_no,
-			"source_warehouse": source_warehouse,
-			"available_qty": flt(actual_qty),
-			"uom": "Kg"
-		}
-	except Exception as e:
-		frappe.log_error(title="validate_cut_bit_asset error", message=frappe.get_traceback())
-		return {"status": "Failed", "message": str(e)}
-
-@frappe.whitelist()
-def submit_cut_bit_transfer(payload, run_legacy_sync=True):
-	"""
-	Handles Cut Bit Transfer (Polymorphic: Clip or Bin):
-	1. Creates a Repack Stock Entry (Source -> Cut Bit Warehouse).
-	2. Sets legacy-compatible mix_barcode (CB_ prefix).
-	3. Retires the source asset mapping (is_retired = 1).
-
-	Args:
-		payload: items + metadata dict (or JSON string).
-		run_legacy_sync: When True (default, direct call) this function also
-		    calls the Legacy Bridge.  Set False when invoked from
-		    process_transaction so the Console's execute_submission_step
-		    handles the Legacy step independently (prevents duplicate sync).
-	"""
-	if isinstance(payload, str):
-		payload = json.loads(payload)
-		
-	# Allow bulk items (standard Console pattern)
-	items_to_process = payload.get("items", [])
-	if not items_to_process:
-		# Fallback for single item integration tests
-		if all([payload.get("item_code"), payload.get("native_batch_no"), payload.get("qty")]):
-			items_to_process = [payload]
-
-	if not items_to_process:
-		return {"status": "Failed", "message": _("No items provided for transfer.")}
-		
-	try:
-		spp_settings = frappe.get_single("SPP Settings")
-		CUTBIT_WH = spp_settings.default_cut_bit_warehouse or "Cutbit - SPP"
-		COMPANY = spp_settings.get("default_company") or "Shree Polymer Products"
-		
-		if not frappe.db.exists("Company", COMPANY):
-			COMPANY = frappe.db.get_value("Company", {}, "name") # Fallback to first available company
-		
-		# Creates a single Repack Stock Entry for all scanned assets
-		se = frappe.new_doc("Stock Entry")
-		se.purpose = "Repack"
-		se.stock_entry_type = "Repack"
-		se.company = COMPANY
-		
-		impacted_mappings = []
-		impacted_clips = [] # To keep compatibility with console's expectation of 'impacted_clips'
-		
-		for it in items_to_process:
-			i_code = it.get("item_code")
-			s_batch = it.get("native_batch_no") or it.get("batch_no")
-			i_qty = flt(it.get("qty") or it.get("available_qty"))
-			m_name = it.get("mapping_name")
-			s_wh = it.get("source_warehouse")
-			a_id = it.get("asset_id") or it.get("clip_name")
-			
-			if not all([i_code, s_batch, i_qty, s_wh]):
-				frappe.throw(_("Incomplete item data for {0}").format(i_code))
-
-			# 1. Resolve/Create the Cutbit batch
-			cutbit_batch_id = f"Cutbit_{i_code}"
-			if not frappe.db.exists("Batch", cutbit_batch_id):
-				batch = frappe.get_doc({
-					"doctype": "Batch",
-					"batch_id": cutbit_batch_id,
-					"item": i_code
-				})
-				batch.insert(ignore_permissions=True)
-			
-			# Row 1: Consume (Source) — use_serial_batch_fields=1 locks the specific
-			# sheeting batch via legacy SLE mode, bypassing v15 SABB auto-selection.
-			se.append("items", {
-				"item_code": i_code,
-				"s_warehouse": s_wh,
-				"qty": i_qty,
-				"transfer_qty": i_qty,
-				"batch_no": s_batch,
-				"use_serial_batch_fields": 1,
-				"is_finished_item": 0,
-				"allow_zero_valuation_rate": 1
-			})
-
-			# Row 2: Produce (Target) — same legacy mode so ERPNext uses our
-			# Cutbit_<item> batch directly instead of auto-generating a new one.
-			se.append("items", {
-				"item_code": i_code,
-				"t_warehouse": CUTBIT_WH,
-				"qty": i_qty,
-				"transfer_qty": i_qty,
-				"batch_no": cutbit_batch_id,
-				"use_serial_batch_fields": 1,
-				"is_finished_item": 1,
-				"mix_barcode": f"CB_{i_code}",
-				"allow_zero_valuation_rate": 1
-			})
-
-			if m_name:
-				impacted_mappings.append(m_name)
-			if a_id:
-				impacted_clips.append(a_id)
-
-		# ERPNext v15: use_serial_batch_fields=1 on both rows uses the legacy
-		# SLE batch path, avoiding the insert→SABB→submit conflict entirely.
-		# If ERPNext still creates SABBs (site config), clear them before submit.
-		se.company = COMPANY
-		se.insert(ignore_permissions=True)
-		frappe.db.commit()
-		se.reload()
-
-		needs_clear = any(item.get("serial_and_batch_bundle") for item in se.items)
-		if needs_clear:
-			for item in se.items:
-				if item.get("serial_and_batch_bundle"):
-					frappe.db.set_value(
-						"Stock Entry Detail", item.name,
-						{"batch_no": None, "serial_no": None, "use_serial_batch_fields": 0},
-						update_modified=False
-					)
-			se.reload()
-
-		se.submit()
-		
-		# 3. Retire Asset Mappings
-		# Business rule: Sheeting Clips are retired at Blanking DC Entry (when their
-		# compound is fully consumed into a Blanking Bin), NOT here. Cut Bit Transfer
-		# only moves the physical trimmings/waste — the clip still holds the remaining
-		# compound for the next Blanking DC cycle. Only Blanking Bin mappings are
-		# retired immediately when their full cut bit content is transferred out.
-		for mapping_name in impacted_mappings:
-			if frappe.db.exists("Item Bin Mapping", mapping_name):
-				frappe.db.set_value("Item Bin Mapping", mapping_name, "is_retired", 1)
-		
-		
-		frappe.db.commit()
-		
-		# Orchestrate impact for sync
-		from shree_polymer_ops.api import TransactionEngine
-		engine = TransactionEngine({})
-		engine.capture_impact(se)
-		
-		# Explicitly add retired mappings to the engine for sync
-		for m_name in impacted_mappings:
-			if frappe.db.exists("Item Clip Mapping", m_name):
-				engine.impacted_clips.append(m_name)
-			elif frappe.db.exists("Item Bin Mapping", m_name):
-				engine.impacted_bins.append(m_name)
-		
-		# 4. Synchronize with Legacy Bridge (Double-Hop Mirroring)
-		# Skipped when run_legacy_sync=False (Console architecture calls Legacy
-		# Bridge independently via execute_submission_step to avoid duplicates).
-		if run_legacy_sync:
-			try:
-				from shree_polymer_legacy_bridge.sync_api import sync_process_transaction
-				bridge_payload = {
-					"reference_id": se.name,
-					"operator": frappe.session.user,
-					"items": items_to_process,
-					"cut_bit_item": items_to_process[0].get("item_code") if items_to_process else None
-				}
-				sync_process_transaction(bridge_payload, "CUT_BIT_TRANSFER", reference_id=se.name)
-			except Exception as bridge_err:
-				frappe.log_error(title="Cut Bit Legacy Sync Failure", message=frappe.get_traceback())
-
-		return {
-			"status": "Success",
-			"message": _("Cut Bit Transfer completed successfully."),
-			"reference_name": se.name,
-			"reference_doctype": "Stock Entry",
-			"impacted_balances": engine.get_impacted_balances(),
-			"impacted_clips": engine.get_impacted_clips(),
-			"impacted_bins": engine.get_impacted_bins()
-		}
-	except Exception as e:
-		frappe.log_error(title="submit_cut_bit_transfer error", message=frappe.get_traceback())
-		return {"status": "Failed", "message": str(e)}
-		
-	except Exception as e:
-		frappe.db.rollback()
-		frappe.log_error(title="submit_cut_bit_transfer error", message=frappe.get_traceback())
-		return {"status": "Failed", "message": str(e)}
-
-
-@frappe.whitelist()
-def get_rejected_compound_inspections():
+def get_rejected_compound_inspections(params=None):
 	"""
 	Fetches rejected compound Quality Inspections that are still located in 
 	the Compound Inspection Warehouse, along with their parameters.
@@ -2155,3 +2074,12 @@ def get_rejected_compound_inspections():
 		frappe.log_error("get_rejected_compound_inspections failed", str(e))
 		return {"status": "Failed", "message": str(e)}
 
+@frappe.whitelist()
+def validate_cut_bit_asset(barcode):
+	"""Backward compatibility alias for unified discovery."""
+	return get_asset_info({"barcode": barcode})
+
+@frappe.whitelist()
+def validate_clip_for_release(barcode):
+	"""Backward compatibility alias for unified discovery."""
+	return get_asset_info({"barcode": barcode})

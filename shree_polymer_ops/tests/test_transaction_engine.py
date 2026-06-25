@@ -6,7 +6,160 @@ from __future__ import unicode_literals
 import frappe
 import unittest
 import json
+from unittest.mock import Mock, patch
 from shree_polymer_ops.api import process_transaction, retry_transaction, TransactionEngine
+
+
+class _FakeItem(dict):
+	"""Stock Entry Detail stand-in supporting both dict-get and attribute access,
+	mirroring how _clear_legacy_stock_fields reads (.get) and writes (item.x = ...)
+	a child row. ``name`` defaults to None to model a pre-insert row."""
+
+	def __init__(self, **kwargs):
+		super().__init__(**kwargs)
+		self.setdefault("name", None)
+
+	def __getattr__(self, key):
+		try:
+			return self[key]
+		except KeyError:
+			raise AttributeError(key)
+
+	def __setattr__(self, key, value):
+		self[key] = value
+
+
+class _FakeDoc:
+	def __init__(self, items, doctype="Stock Entry"):
+		self.doctype = doctype
+		self.items = items
+		self.docstatus = 1
+
+	def as_dict(self):
+		return {"doctype": self.doctype, "name": "EXISTING-DOC"}
+
+
+class TestTransactionEngineBatchResolution(unittest.TestCase):
+	def test_resolve_batch_identifiers_marks_outward_batch_rows_for_legacy_fields(self):
+		"""Specific outward batches must use ERPNext's old batch-field submit path."""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+		params = {
+			"doctype": "Stock Entry",
+			"items": [
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_26E21X1",
+					"s_warehouse": "Inspection - SPP",
+					"t_warehouse": "Stores - SPP",
+				},
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_26E21X2",
+					"t_warehouse": "Stores - SPP",
+				},
+			],
+		}
+
+		fake_db = Mock()
+		fake_db.get_value.return_value = "C_TEST/26/05/21/001"
+		with patch("shree_polymer_ops.api.frappe.db", fake_db):
+			engine._resolve_batch_identifiers(params)
+
+		self.assertEqual(params["items"][0]["batch_no"], "C_TEST/26/05/21/001")
+		self.assertEqual(params["items"][0]["spp_batch_number"], "C_26E21X1")
+		self.assertEqual(params["items"][0]["use_serial_batch_fields"], 1)
+		self.assertNotIn("use_serial_batch_fields", params["items"][1])
+
+	def test_marks_unresolved_outward_batch_rows_for_legacy_fields(self):
+		"""MBM, FBM, and CI payloads must be protected even before batch lookup succeeds."""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+		params = {
+			"doctype": "Stock Entry",
+			"items": [
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_TEST/26/05/21/001",
+					"s_warehouse": "Compound Inspection - SPP",
+					"t_warehouse": "Compound - SPP",
+					"use_serial_batch_fields": 0,
+				},
+				{
+					"item_code": "C_TEST",
+					"batch_no": "C_TEST/26/05/21/002",
+					"t_warehouse": "Compound - SPP",
+				},
+			],
+		}
+
+		engine._mark_stock_entry_outward_rows_for_legacy_fields(params)
+
+		self.assertEqual(params["items"][0]["use_serial_batch_fields"], 1)
+		self.assertNotIn("use_serial_batch_fields", params["items"][1])
+
+	def test_clear_legacy_stock_fields_keeps_deliberate_accumulation_batch(self):
+		"""Cut Bit's produced row deliberately targets the existing Cutbit_<item>
+		batch (use_serial_batch_fields=1 + explicit batch_no that exists). It must
+		NOT be cleared, so stock accumulates into one canonical batch like legacy.
+		Sheeting/MBE produced rows carry no batch_no and must still be cleared so
+		ERPNext mints a fresh batch.
+		"""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+
+		cut_bit_target = _FakeItem(
+			item_code="C_8010",
+			t_warehouse="Cutbit - SPP",
+			batch_no="Cutbit_C_8010",
+			use_serial_batch_fields=1,
+		)
+		sheeting_target = _FakeItem(
+			item_code="T3411",
+			t_warehouse="Sheeting - SPP",
+			spp_batch_number="C_26D28X6-1",
+			use_serial_batch_fields=1,
+		)
+		doc = _FakeDoc([cut_bit_target, sheeting_target])
+
+		fake_db = Mock()
+		fake_db.exists.return_value = True  # Cutbit_C_8010 exists
+		with patch("shree_polymer_ops.api.frappe.db", fake_db):
+			engine._clear_legacy_stock_fields(doc)
+
+		# Cut Bit target preserved → accumulates into Cutbit_C_8010
+		self.assertEqual(cut_bit_target["batch_no"], "Cutbit_C_8010")
+		self.assertEqual(cut_bit_target["use_serial_batch_fields"], 1)
+
+		# Sheeting target cleared → ERPNext auto-creates a fresh batch
+		self.assertIsNone(sheeting_target["batch_no"])
+		self.assertEqual(sheeting_target["use_serial_batch_fields"], 0)
+
+
+class TestTransactionEngineWorkOrderIdempotency(unittest.TestCase):
+	def test_work_order_reference_id_lookup_includes_production_item(self):
+		"""Work Planning sends one shared reference id for multiple line items.
+		Each Work Order must be idempotent per produced item, otherwise all rows
+		reuse the first Work Order and inherit the same Job Card.
+		"""
+		engine = TransactionEngine({"context": {}, "sequence": []})
+		fake_db = Mock()
+		fake_db.get_value.return_value = "MFG-WO-EXISTING"
+
+		with (
+			patch("shree_polymer_ops.api.frappe.db", fake_db),
+			patch("shree_polymer_ops.api.frappe.get_doc", return_value=_FakeDoc([], doctype="Work Order")),
+		):
+			engine._create_doc({
+				"doctype": "Work Order",
+				"referenceid": "WP-TEST-001",
+				"production_item": "T4012 TI",
+				"qty": 160,
+				"__submit": True,
+			})
+
+		fake_db.get_value.assert_called_once_with(
+			"Work Order",
+			{"referenceid": "WP-TEST-001", "production_item": "T4012 TI"},
+			"name",
+		)
 
 
 class TestTransactionEngine(unittest.TestCase):

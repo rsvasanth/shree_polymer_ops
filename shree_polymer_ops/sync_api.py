@@ -346,14 +346,25 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 		"Quality Parameter": get_quality_parameters,
 		"Quality Inspection Template": get_quality_templates,
 		"Quality Template Parameter": get_quality_template_params,
+		"SPP Defect Type": get_spp_defect_types,
+		"SPP Inspection Template": get_spp_inspection_templates,
+		"SPP Inspection Template Defect": get_spp_inspection_template_defects,
 		"Workstation": get_workstations,
 		"Operation": get_operations,
 		"BOM": get_boms,
 		"Employee": get_employees,
+		"Deflashing Vendor": get_deflashing_vendors,
 		"User": get_users,
 		"Batch": get_batches,
 		"Sheeting Clip": get_sheeting_clips,
-		"Quality Inspection": get_rejected_quality_inspections
+		"Quality Inspection": get_rejected_quality_inspections,
+		"Shift Type": get_shift_types,
+		"Blanking Bin": get_blanking_bins,
+		"Mould Specification": get_mould_specifications,
+		"Product Mould Definition": get_product_mould_definitions,
+		"SPP Material Receipt": get_spp_material_receipts,
+		"Work Plan Item Target": get_work_plan_item_targets,
+		"Asset": get_assets,
 	}
 
 	# 1. Capture server time immediately to ensure consistent deltas
@@ -371,7 +382,14 @@ def get_master_updates(last_sync_time=None, doctypes=None, sync_map=None):
 	if "Quality Inspection Template" in result and result["Quality Inspection Template"]:
 		template_names = [t.name for t in result["Quality Inspection Template"]]
 		result["Quality Template Parameter"] = get_quality_template_params(template_names=template_names)
-		
+
+	# SPP Inspection Template child fetch — mirror the Quality Template pattern
+	if "SPP Inspection Template" in result and result["SPP Inspection Template"]:
+		spp_template_names = [t.name for t in result["SPP Inspection Template"]]
+		result["SPP Inspection Template Defect"] = get_spp_inspection_template_defects(
+			template_names=spp_template_names
+		)
+
 	if "Quality Inspection" in result and result["Quality Inspection"]:
 		qi_names = [q.name for q in result["Quality Inspection"]]
 		result["quality_inspection_readings"] = get_quality_inspection_readings(qi_names=qi_names)
@@ -760,6 +778,249 @@ def get_employees(last_sync_time=None):
 		fields=["name", "employee_name", "user_id", "designation", "branch", "department", "modified"]
 	)
 
+def get_deflashing_vendors(last_sync_time=None):
+	"""Get deflashing-vendor Suppliers for the Console vendor master.
+
+	On Ops the deflashing vendors are Suppliers in the "Job Worker" supplier group.
+	The Supplier name carries the code the Console-side `deflashing_vendor` inventory
+	dimension uses on dispatch/receipt. Identified by the Job Worker group (not the
+	DF name prefix), so Job Worker vendors whose name is not DF-prefixed sync too.
+	"""
+	filters = {"supplier_group": "Job Worker"}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	return frappe.get_all(
+		"Supplier",
+		filters=filters,
+		fields=["name", "supplier_name", "supplier_group", "disabled", "modified"]
+	)
+
+def get_shift_types(last_sync_time=None):
+	"""Get active shift types for synchronization."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	
+	# Attempt to get 'shift_series' if it exists as a custom field
+	fields = ["name", "start_time", "end_time", "modified"]
+	meta = frappe.get_meta("Shift Type")
+	if meta.has_field("shift_series"):
+		fields.append("shift_series")
+		
+	return frappe.get_all(
+		"Shift Type",
+		filters=filters,
+		fields=fields
+	)
+
+
+def get_assets(last_sync_time=None):
+	"""Sync physical Asset records (Blanking Bins + Moulds) to Console.
+
+	Filtered to asset_category in ("Blanking Bin", "Mould") to avoid syncing
+	office equipment etc. Console needs `location`, `bin_weight`, `item_code`
+	to validate BDE scans locally and resolve Asset Movement source_location
+	declaratively (instead of round-tripping `get_asset_info` on every scan).
+
+	`barcode_text` and `bin_weight` are SPP custom fields on Asset; uses
+	_get_fields to silently drop any that aren't installed on this site.
+	"""
+	filters = {
+		"docstatus": ["!=", 2],
+	}
+	# asset_category may not exist on a barebones Frappe install; guard it.
+	if frappe.get_meta("Asset").has_field("asset_category"):
+		filters["asset_category"] = ["in", ["Blanking Bin", "Mould"]]
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+
+	fields = _get_fields("Asset", [
+		"name", "asset_name", "asset_category",
+		"item_code", "item_name",
+		"barcode_text", "bin_weight",
+		"location", "status",
+		"company", "modified",
+	])
+	return frappe.get_all(
+		"Asset",
+		filters=filters,
+		fields=fields,
+		limit_page_length=0,
+	)
+
+
+def get_blanking_bins(last_sync_time=None):
+	"""Get blanking bins for master data sync."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+	
+	return frappe.get_all(
+		"Blanking Bin",
+		filters=filters,
+		fields=["name", "bin_code", "bin_weight", "modified"]
+	)
+
+
+def get_mould_specifications(last_sync_time=None):
+	"""Get mould specifications with child table and linked asset info for master data sync."""
+	filters = "1=1"
+	if last_sync_time:
+		filters = f"ms.modified >= '{last_sync_time}'"
+	
+	moulds = frappe.db.sql(f"""
+		SELECT 
+			ms.name, ms.naming_id, ms.mould_ref, ms.compound_code, ms.spp_ref,
+			ms.mould_status, ms.noof_cavities, ms.cure_time, ms.no_of_piece, ms.no_of_cavity_per_blank,
+			ms.shell_weight, ms.pot_residue, ms.avg_blank_wtproduct_gms,
+			ms.wtpiece_avg_gms, ms.wtlift_avg_gms, ms.modified,
+			a.item_code as asset_item_code, a.item_name as asset_item_name
+		FROM `tabMould Specification` ms
+		LEFT JOIN `tabAsset` a ON a.name = ms.mould_ref
+		WHERE {filters}
+	""", as_dict=True)
+	
+	for m in moulds:
+		m["blank_specifications"] = frappe.get_all(
+			"Blank Specification",
+			filters={"parent": m.name},
+			fields=[
+				"blank_type", "blank_width_mm", "blank_length_mm", "blank_thickness_mm",
+				"no_of_piece", "wtpiece_min_gms", "wtpiece_max_gms", "wtpiece_avg_gms",
+				"wtlift_min_gms", "wtlift_max_gms", "wtlift_avg_gms"
+			]
+		)
+
+	return moulds
+
+
+def get_product_mould_definitions(last_sync_time=None):
+	"""Master records for Console Product Mould Definition mirror.
+
+	Superset of Mould Specification: moulding parameters + ordered finishing
+	operations. The customer-inspection gate now lives PER OPERATION on each
+	Product Mould Operation child row (requires_customer_inspection +
+	qc_template); the parent-level customer fields were removed.
+	"""
+	filters = "1=1"
+	if last_sync_time:
+		filters = f"pmd.modified >= '{last_sync_time}'"
+
+	defs = frappe.db.sql(f"""
+		SELECT
+			pmd.name, pmd.naming_id, pmd.mould_ref, pmd.mould_item_name, pmd.spp_ref,
+			pmd.mould_status, pmd.is_active, pmd.mould_type, pmd.mould_size,
+			pmd.noof_cavities, pmd.cure_time,
+			pmd.no_of_piece, pmd.no_of_cavity_per_blank,
+			pmd.release_spray,
+			pmd.pot_residue, pmd.avg_blank_wtproduct_gms, pmd.avg_product_wt,
+			pmd.avg_mat_wt, pmd.one_no_qty_equal_kgs,
+			pmd.wtpiece_avg_gms, pmd.wtlift_avg_gms, pmd.modified
+		FROM `tabProduct Mould Definition` pmd
+		WHERE {filters}
+	""", as_dict=True)
+
+	for d in defs:
+		d["operations"] = frappe.get_all(
+			"Product Mould Operation",
+			filters={"parent": d.name},
+			fields=[
+				"operation", "is_mandatory", "notes",
+				"requires_customer_inspection", "qc_template",
+				"idx",
+			],
+			order_by="idx",
+		)
+		d["production_items"] = frappe.get_all(
+			"Product Mould Production Item",
+			filters={"parent": d.name},
+			fields=["item", "item_group", "idx"],
+			order_by="idx",
+		)
+		d["insert_specifications"] = frappe.get_all(
+			"Product Mould Insert Specification",
+			filters={"parent": d.name},
+			fields=["item_code", "item_group", "weight", "no_of_piece", "idx"],
+			order_by="idx",
+		)
+		d["required_certifications"] = frappe.get_all(
+			"Product Mould Certification",
+			filters={"parent": d.name},
+			fields=["certification", "notes", "idx"],
+			order_by="idx",
+		)
+		d["fixture_ref"] = frappe.get_all(
+			"PMD Fixture",
+			filters={"parent": d.name},
+			fields=["fixture", "idx"],
+			order_by="idx",
+		)
+		d["allowed_workstations"] = frappe.get_all(
+			"PMD Allowed Workstation",
+			filters={"parent": d.name},
+			fields=["workstation", "idx"],
+			order_by="idx",
+		)
+		d["blank_specifications"] = frappe.get_all(
+			"Blank Specification",
+			filters={"parent": d.name},
+			fields=[
+				"blank_type", "blank_width_mm", "blank_length_mm", "blank_thickness_mm",
+				"no_of_piece", "wtpiece_min_gms", "wtpiece_max_gms", "wtpiece_avg_gms",
+				"wtlift_min_gms", "wtlift_max_gms", "wtlift_avg_gms"
+			]
+		)
+
+	return defs
+
+
+def get_spp_material_receipts(last_sync_time=None):
+	"""SPP Material Receipt records with child items for Console mirror."""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+
+	receipts = frappe.get_all(
+		"SPP Material Receipt",
+		filters=filters,
+		fields=[
+			"name", "stock_entry", "stock_entry_type",
+			"receipt_date", "company", "remarks", "modified",
+		],
+		limit_page_length=0,
+	)
+	for r in receipts:
+		r["items"] = frappe.get_all(
+			"SPP Material Receipt Item",
+			filters={"parent": r.name},
+			fields=[
+				"item_code", "item_name", "batch_no",
+				"mix_barcode", "spp_batch_no",
+				"product_mould_definition", "one_no_qty_equal_kgs",
+				"qty", "uom", "warehouse", "idx",
+			],
+			order_by="idx",
+		)
+	return receipts
+
+
+def get_work_plan_item_targets(last_sync_time=None):
+	"""
+	Get Work Plan Item Target records for console offline caching.
+	These define the target_qty per item per shift_type, used in the
+	Work Planning screen to auto-calculate Planned Qty (actual_weight).
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = [">=", last_sync_time]
+
+	return frappe.get_all(
+		"Work Plan Item Target",
+		filters=filters,
+		fields=["name", "item", "shift_type", "shift_series", "target_qty", "modified"],
+		limit=10000
+	)
+
 
 def _get_fields(doctype, fields):
 	"""Filter fields that exist in the doctype, always including 'name'."""
@@ -772,6 +1033,108 @@ def _get_fields(doctype, fields):
 	if "name" not in filtered:
 		filtered.insert(0, "name")
 	return filtered
+
+
+@frappe.whitelist()
+def get_item_target_and_actual_weight(item_code, shift_time, shift_series=None):
+	"""
+	Get target quantity and auto-calculated actual weight for a given item + shift
+	from the Ops site (25spp.local). Used by the Console Work Planning screen
+	to auto-populate Planned Qty when operator selects an item and shift.
+
+	Lookup chain (broadest to narrowest):
+	  1. Exact match on Work Plan Item Target (item + shift_type)
+	  2. Normalised shift_time variants (leading zero / without)
+	  3. Fallback match on item + shift_series
+	  4. Strip any site prefix from item_code (e.g. "t.T7056" -> "T7056")
+
+	Multiplier is taken from SPP Settings.target_qty (default 2 if not set).
+
+	Returns:
+	    dict: { target_qty, multiplier, actual_weight }
+	         Returns zeros when no target is configured — caller should
+	         display a warning rather than block the user.
+	"""
+	from frappe.utils import flt
+
+	target_qty = 0.0
+	# Read multiplier from SPP Settings; fallback to 2.0 (the standard shift weight factor)
+	multiplier = 2.0
+	try:
+		spp_val = frappe.db.get_single_value("SPP Settings", "target_qty")
+		if spp_val:
+			multiplier = flt(spp_val, 3)
+	except Exception:
+		pass
+
+	# Build candidate shift_time strings to handle HH:MM:SS vs H:MM:SS differences
+	shift_candidates = [str(shift_time)]
+	if shift_time and ":" in str(shift_time):
+		parts = str(shift_time).split(":")
+		if len(parts) == 3:
+			hr, mn, sc = parts
+			# Add version without leading zero
+			if hr.startswith("0") and len(hr) > 1:
+				shift_candidates.append(f"{hr[1:]}:{mn}:{sc}")
+			# Add version with leading zero
+			elif not hr.startswith("0") and len(hr) == 1:
+				shift_candidates.append(f"0{hr}:{mn}:{sc}")
+
+	shift_series_candidates = []
+	if shift_series:
+		shift_series_candidates.append(str(shift_series))
+
+	if not shift_series_candidates:
+		for shift_cand in shift_candidates:
+			resolved_series = frappe.db.get_value(
+				"Shift Type",
+				{"start_time": shift_cand},
+				"shift_series"
+			)
+			if resolved_series and resolved_series not in shift_series_candidates:
+				shift_series_candidates.append(str(resolved_series))
+
+	# Build candidate item codes — strip common site prefixes like "t.", "dev.", "spp."
+	item_candidates = [item_code]
+	if item_code and "." in item_code:
+		stripped = item_code.split(".", 1)[1]
+		if stripped:
+			item_candidates.append(stripped)
+
+	target_val = None
+	for item_cand in item_candidates:
+		if target_val:
+			break
+		for shift_cand in shift_candidates:
+			target_val = frappe.db.get_value(
+				"Work Plan Item Target",
+				{"item": item_cand, "shift_type": shift_cand},
+				"target_qty"
+			)
+			if target_val:
+				break
+
+	if not target_val:
+		for item_cand in item_candidates:
+			if target_val:
+				break
+			for series_cand in shift_series_candidates:
+				target_val = frappe.db.get_value(
+					"Work Plan Item Target",
+					{"item": item_cand, "shift_series": series_cand},
+					"target_qty"
+				)
+				if target_val:
+					break
+
+	if target_val:
+		target_qty = flt(target_val, 3)
+
+	return {
+		"target_qty": target_qty,
+		"multiplier": multiplier,
+		"actual_weight": round(target_qty * multiplier, 3)
+	}
 
 @frappe.whitelist()
 def get_item_details(item_code):
@@ -1329,15 +1692,15 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 			item.item_name,
 			item.item_group,
 			sle.warehouse,
-			sle.batch_no,
-			SUM(sle.actual_qty) as actual_qty,
+			COALESCE(sbe.batch_no, sle.batch_no) as batch_no,
+			SUM(CASE WHEN sle.serial_and_batch_bundle IS NOT NULL AND sle.serial_and_batch_bundle != '' THEN sbe.qty ELSE sle.actual_qty END) as actual_qty,
 			CASE 
-				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, sle.batch_no DESC) = 1 
+				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, COALESCE(sbe.batch_no, sle.batch_no) DESC) = 1 
 				THEN COALESCE(bin.reserved_qty, 0) 
 				ELSE 0 
 			END as reserved_qty,
 			CASE 
-				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, sle.batch_no DESC) = 1 
+				WHEN ROW_NUMBER() OVER(PARTITION BY sle.item_code, sle.warehouse ORDER BY COALESCE(batch.creation, '1900-01-01') DESC, COALESCE(sbe.batch_no, sle.batch_no) DESC) = 1 
 				THEN COALESCE(bin.projected_qty, 0) 
 				ELSE 0 
 			END as projected_qty,
@@ -1350,16 +1713,18 @@ def _get_all_batches_balance(item_code, warehouse, batch_no=None):
 		INNER JOIN 
 			`tabItem` item ON sle.item_code = item.name
 		LEFT JOIN 
-			`tabBatch` batch ON sle.batch_no = batch.name AND item.has_batch_no = 1
+			`tabSerial and Batch Entry` sbe ON sbe.parent = sle.serial_and_batch_bundle
+		LEFT JOIN 
+			`tabBatch` batch ON COALESCE(sbe.batch_no, sle.batch_no) = batch.name AND item.has_batch_no = 1
 		LEFT JOIN
 			`tabBin` bin ON bin.item_code = sle.item_code AND bin.warehouse = sle.warehouse
 		WHERE 
 			sle.item_code = %s
 			AND sle.warehouse = %s
 			AND sle.is_cancelled = 0
-			{"AND sle.batch_no = %s" if batch_no else ""}
+			{"AND COALESCE(sbe.batch_no, sle.batch_no) = %s" if batch_no else ""}
 		GROUP BY 
-			sle.item_code, sle.warehouse, sle.batch_no
+			sle.item_code, sle.warehouse, COALESCE(sbe.batch_no, sle.batch_no)
 		ORDER BY 
 			sle.item_code, sle.warehouse, batch.creation DESC
 	"""
@@ -1773,56 +2138,14 @@ def find_draft_stock_entry(barcode, item_code=None):
 	
 	se_item = se_items[0]
 	stock_entry_name = se_item.stock_entry
-	
-	# Try to find the DCR reference
-	# The DCR tracks which delivery created the raw materials
-	# We look at the Work Order → source materials → DCR chain
-	dc_receipt_id = ""
-	
 	work_order = frappe.db.get_value("Stock Entry", stock_entry_name, "work_order")
-	if work_order:
-		# Check if there's a custom link to DCR on the Work Order or via the source material's DCR
-		# The DCR reference is typically on the source Stock Entry that received the materials
-		# For now, try to find it via the consumption items' batch trail
-		consumption_items = frappe.db.sql("""
-			SELECT sed.mix_barcode, sed.spp_batch_number, sed.item_code
-			FROM `tabStock Entry Detail` sed
-			WHERE sed.parent = %(se)s AND sed.is_finished_item = 0
-			LIMIT 1
-		""", {"se": stock_entry_name}, as_dict=True)
-		
-		if consumption_items:
-			rm_barcode = consumption_items[0].mix_barcode or consumption_items[0].spp_batch_number
-			if rm_barcode:
-				# Find the Material Receipt SE that brought in this raw material
-				receipt_se = frappe.db.sql("""
-					SELECT sed.parent
-					FROM `tabStock Entry Detail` sed
-					INNER JOIN `tabStock Entry` se ON sed.parent = se.name
-					WHERE (sed.mix_barcode = %(barcode)s OR sed.spp_batch_number = %(barcode)s)
-					  AND se.stock_entry_type = 'Material Receipt'
-					  AND se.docstatus = 1
-					ORDER BY se.creation DESC
-					LIMIT 1
-				""", {"barcode": rm_barcode}, as_dict=True)
-				
-				if receipt_se:
-					# Check if this Material Receipt is linked to a DCR
-					# DCR stores its SE reference, or the SE might have a custom link
-					dcr = frappe.db.get_value(
-						"Delivery Challan Receipt",
-						{"stock_entry": receipt_se[0].parent},
-						"name"
-					)
-					if dcr:
-						dc_receipt_id = dcr
-	
+
 	return {
 		"stock_entry": stock_entry_name,
 		"item_code": se_item.item_code,
 		"qty": float(se_item.qty),
 		"batch_no": se_item.batch_no or se_item.spp_batch_number or barcode,
-		"dc_receipt_id": dc_receipt_id,
+		"dc_receipt_id": "",
 		"work_order": work_order or ""
 	}
 
@@ -1893,26 +2216,11 @@ def get_compound_aging_info(compound_ref, stock_id=None, dc_receipt_id=None):
 		return {}
 	
 	mixing_datetime = None
-	
-	# Try DCR first (most accurate source)
-	if dc_receipt_id and frappe.db.exists("Delivery Challan Receipt", dc_receipt_id):
-		dcr_data = frappe.db.get_value(
-			"Delivery Challan Receipt",
-			dc_receipt_id,
-			["dc_receipt_date", "mixing_time"],
-			as_dict=True
-		)
-		if dcr_data:
-			date_part = str(getdate(dcr_data.dc_receipt_date)) if dcr_data.dc_receipt_date else None
-			time_part = str(dcr_data.mixing_time) if dcr_data.mixing_time else None
-			if date_part and time_part:
-				# Trim microseconds if present
-				if len(time_part) > 8:
-					time_part = time_part.split('.')[0]
-				mixing_datetime = f"{date_part} {time_part}"
-	
-	# Fallback to Stock Entry posting date/time
-	if not mixing_datetime and stock_id:
+
+	# dc_receipt_id is accepted for backward-compat with the Console caller but
+	# ignored — per ADR-006 Ops never resolves Legacy-only doctypes. Mixing
+	# time comes from the Stock Entry posting date/time.
+	if stock_id:
 		se_data = frappe.db.get_value(
 			"Stock Entry",
 			stock_id,
@@ -2159,3 +2467,71 @@ def process_stock_sync_event(item_code, warehouse, batch_no=None, mix_barcode=No
 		"reserved_qty": reserved_qty
 	}).insert(ignore_permissions=True)
 	frappe.db.commit()
+
+
+# ============================================================================
+# SPP Quality Control master sync endpoints (consumed by Console sync_handler)
+# ============================================================================
+
+@frappe.whitelist()
+def get_spp_defect_types(last_sync_time=None):
+	"""Fetch SPP Defect Type master — defect category list used by inspection screens.
+
+	Console writes these into `Console SPP Defect Type` (read-only cache).
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = (">=", last_sync_time)
+	return frappe.get_all(
+		"SPP Defect Type",
+		filters=filters,
+		fields=[
+			"name", "defect_code", "defect_label", "defect_alias",
+			"defect_category", "is_active", "description", "modified",
+		],
+	)
+
+
+@frappe.whitelist()
+def get_spp_inspection_templates(last_sync_time=None):
+	"""Fetch SPP Inspection Template parent rows.
+
+	Console writes these into `Console SPP Inspection Template`. Child rows
+	are pulled via get_spp_inspection_template_defects.
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = (">=", last_sync_time)
+	return frappe.get_all(
+		"SPP Inspection Template",
+		filters=filters,
+		fields=[
+			"name", "template_name", "inspection_type", "item_code", "is_active",
+			"is_default_for_inspection_type",
+			"id_target", "id_tolerance", "od_target", "od_tolerance",
+			"hardness_target", "thickness_target", "modified",
+		],
+	)
+
+
+@frappe.whitelist()
+def get_spp_inspection_template_defects(last_sync_time=None, template_names=None):
+	"""Fetch SPP Inspection Template Defect child rows.
+
+	When `template_names` is provided (the common case from delta sync), returns
+	only the children of those parents. Otherwise returns all rows modified since
+	`last_sync_time` (initial fetch / cold sync).
+	"""
+	filters = {}
+	if last_sync_time:
+		filters["modified"] = (">=", last_sync_time)
+	if template_names:
+		filters["parent"] = ["in", template_names]
+	return frappe.get_all(
+		"SPP Inspection Template Defect",
+		filters=filters,
+		fields=[
+			"name", "parent", "defect_type", "defect_label",
+			"display_order", "modified",
+		],
+	)

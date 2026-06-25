@@ -150,6 +150,15 @@ doc_events = {
 	"User": {
 		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
 	},
+	"Shift Type": {
+		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
+	"Asset": {
+		"on_update": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
+	"Asset Movement": {
+		"on_submit": "shree_polymer_ops.sync_api.trigger_console_sync"
+	},
 	"Stock Entry": {
 		"on_submit": "shree_polymer_ops.sync_api.trigger_console_sync",
 		"on_cancel": [
@@ -257,7 +266,7 @@ doc_events = {
 
 # Fixtures
 fixtures = [
-    {"dt": "Custom Field", "filters": [["fieldname", "in", ["mix_barcode", "spp_batch_number"]]]}
+    {"dt": "Custom Field", "filters": [["fieldname", "in", ["mix_barcode", "spp_batch_number", "referenceid", "shift_series"]]]}
 ]
 
 # default_log_clearing_doctypes = {

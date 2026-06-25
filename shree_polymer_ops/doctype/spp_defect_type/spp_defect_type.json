@@ -1,0 +1,90 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "autoname": "field:defect_code",
+ "creation": "2026-05-20 11:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "defect_code",
+  "defect_label",
+  "defect_alias",
+  "defect_category",
+  "is_active",
+  "description"
+ ],
+ "fields": [
+  {
+   "fieldname": "defect_code",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Defect Code",
+   "reqd": 1,
+   "unique": 1,
+   "description": "Canonical code e.g. FLOW, BUBBLE, CUTMARK, DEFLASH. Stable identifier — referenced by inspection records and templates."
+  },
+  {
+   "fieldname": "defect_label",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Defect Label",
+   "reqd": 1,
+   "description": "Human-readable label shown on the shop-floor inspection screen."
+  },
+  {
+   "fieldname": "defect_alias",
+   "fieldtype": "Data",
+   "label": "Defect Alias",
+   "description": "Short tag preserved for continuity with legacy labels, e.g. (FL), (BU)."
+  },
+  {
+   "fieldname": "defect_category",
+   "fieldtype": "Select",
+   "label": "Category",
+   "options": "Visual\nDimensional\nFunctional\nMaterial\nOther",
+   "default": "Visual"
+  },
+  {
+   "fieldname": "is_active",
+   "fieldtype": "Check",
+   "label": "Is Active",
+   "default": "1",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "description",
+   "fieldtype": "Small Text",
+   "label": "Description"
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2026-05-20 11:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Shree Polymer Ops",
+ "name": "SPP Defect Type",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "read": 1,
+   "role": "Quality Manager"
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
